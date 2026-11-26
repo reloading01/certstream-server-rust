@@ -965,6 +965,7 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
         rate_limiter,
         streams,
         issuer_cache: shared_issuer_cache,
+        resume,
     } = ctx;
     use tokio::time::sleep;
 
@@ -1934,6 +1935,7 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
             let job_stats = Arc::clone(&stats);
             let job_streams = Arc::clone(&streams);
             let job_retain_leaf = filters.active();
+            let job_resume = resume.clone();
             let job_verification = verification;
             let job_source = Arc::clone(&source);
             let job_issuer_cache = Arc::clone(&issuer_cache);
@@ -1965,6 +1967,7 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                     messages_counter: &job_counter_messages,
                     streams: &job_streams,
                     retain_leaf: job_retain_leaf,
+                    resume: job_resume.as_deref(),
                 };
                 for (i, leaf) in leaves.into_iter().enumerate().skip(offset_in_tile) {
                     let cert_index = tile_start_index + i as u64;

@@ -95,6 +95,7 @@ async fn a_rejected_range_below_the_head_is_requested_again() {
         filters: FilterHub::new(tx),
         nats: None,
         issuer_cache: Arc::new(IssuerCache::new()),
+        resume: None,
     };
     let watcher = tokio::spawn(run_watcher_with_cache(log, ctx));
 

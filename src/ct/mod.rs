@@ -416,6 +416,8 @@ pub struct WatcherContext {
     /// lets distinct logs amortise fetches for the roots they have in common
     /// (Let's Encrypt R10, ISRG X1, …).
     pub issuer_cache: Arc<IssuerCache>,
+    /// Replay buffer behind `/?since=`. `None` unless `CERTSTREAM_RESUME_SECONDS` > 0.
+    pub resume: Option<Arc<crate::resume::ResumeBuffer>>,
 }
 
 /// Builds the cache entry from the `Arc`s the message already holds, so it
@@ -521,6 +523,7 @@ pub struct BroadcastTargets<'a> {
     /// Whether a server-side filter exists and so the payload must keep the
     /// parsed leaf for matching.
     pub retain_leaf: bool,
+    pub resume: Option<&'a crate::resume::ResumeBuffer>,
 }
 
 pub fn broadcast_cert(msg: CertificateMessage, cached: CachedCert, to: &BroadcastTargets<'_>) {
@@ -531,18 +534,25 @@ pub fn broadcast_cert(msg: CertificateMessage, cached: CachedCert, to: &Broadcas
         messages_counter,
         streams,
         retain_leaf,
+        resume,
     } = *to;
 
     cache.push(cached);
 
     // No live subscribers? Skip the serialise round-trip — it can be ~1-3 KB
-    // of JSON per cert × tens of thousands per second × three formats.
-    if tx.receiver_count() == 0 {
+    // of JSON per cert × tens of thousands per second × three formats. The
+    // resume buffer still needs the payload: a disconnected client is exactly
+    // the moment there may be no subscriber.
+    if tx.receiver_count() == 0 && resume.is_none() {
         stats.certificates_processed.fetch_add(1, Ordering::Relaxed);
         return;
     }
 
+    let seen = msg.data.seen;
     if let Some(serialized) = msg.pre_serialize(streams, retain_leaf) {
+        if let Some(buffer) = resume {
+            buffer.push(seen, &serialized.lite);
+        }
         // This is what serialization produced, not what went out on the wire.
         // A single domains-only subscriber still pays for `full` and `lite`
         // being serialized when those formats are enabled, and the gap between
@@ -656,6 +666,7 @@ mod broadcast_tests {
                 messages_counter: &counter,
                 streams: &streams,
                 retain_leaf: false,
+                resume: None,
             },
         );
 
@@ -695,6 +706,7 @@ mod broadcast_tests {
                 messages_counter: &counter,
                 streams: &streams,
                 retain_leaf: false,
+                resume: None,
             },
         );
         assert_eq!(

@@ -14,6 +14,7 @@ mod middleware;
 mod nats;
 mod models;
 mod rate_limit;
+mod resume;
 mod sse;
 mod state;
 mod tls;
@@ -330,6 +331,10 @@ async fn main() {
     let log_tracker = Arc::new(LogTracker::new());
     let server_stats = Arc::new(ServerStats::new());
     let cert_cache = Arc::new(CertificateCache::new(config.api.cache_capacity));
+    let resume_buffer = resume::ResumeBuffer::new(config.resume_seconds);
+    if resume_buffer.is_some() {
+        info!(seconds = config.resume_seconds, "lite stream resume buffer enabled");
+    }
 
     let rate_limiter = RateLimiter::new(config.rate_limit.clone(), hot_reload_manager.clone());
 
@@ -371,6 +376,7 @@ async fn main() {
 
     if !cli_args.dry_run {
         let watcher_ctx = WatcherContext {
+            resume: resume_buffer.clone(),
             client: client.clone(),
             tx: tx.clone(),
             config: ct_log_config.clone(),
@@ -478,6 +484,7 @@ async fn main() {
             prometheus_handle,
             started_at,
             shutdown_token: shutdown_token.clone(),
+            resume_buffer: resume_buffer.clone(),
         },
     );
 
@@ -1324,6 +1331,7 @@ struct RouterDeps {
     prometheus_handle: metrics_exporter_prometheus::PrometheusHandle,
     started_at: std::time::Instant,
     shutdown_token: CancellationToken,
+    resume_buffer: Option<Arc<resume::ResumeBuffer>>,
 }
 
 fn build_router(protocols: &config::ProtocolConfig, config: &Config, deps: RouterDeps) -> Router {
@@ -1339,9 +1347,11 @@ fn build_router(protocols: &config::ProtocolConfig, config: &Config, deps: Route
         prometheus_handle,
         started_at,
         shutdown_token,
+        resume_buffer,
     } = deps;
     let streams = Arc::new(config.streams.clone());
     let state = Arc::new(AppState {
+        resume: resume_buffer.clone(),
         filters: filter_hub,
         deflate: deflate::DeflateHub::new(tx.clone(), config.buffer_size),
         tx: tx.clone(),

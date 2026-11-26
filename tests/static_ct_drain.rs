@@ -148,6 +148,7 @@ async fn drain(fake: FakeLog, config: CtLogConfig, deadline: Duration) -> FakeLo
         filters: FilterHub::new(tx),
         nats: None,
         issuer_cache: Arc::new(IssuerCache::new()),
+        resume: None,
     };
     let watcher = tokio::spawn(run_static_ct_watcher(log, ctx));
 

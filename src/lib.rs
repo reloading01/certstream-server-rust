@@ -37,6 +37,8 @@ pub mod hot_reload;
 pub mod lag_policy;
 #[doc(hidden)]
 pub mod rate_limit;
+
+pub mod resume;
 #[doc(hidden)]
 pub mod sse;
 #[doc(hidden)]

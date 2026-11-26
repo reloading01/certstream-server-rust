@@ -878,6 +878,8 @@ pub struct Config {
     pub port: u16,
     pub log_level: String,
     pub buffer_size: usize,
+    /// Seconds of lite payloads kept for `/?since=` replay; 0 turns it off.
+    pub resume_seconds: u64,
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
     pub custom_logs: Vec<CustomCtLog>,
@@ -905,6 +907,7 @@ struct YamlConfig {
     port: Option<u16>,
     log_level: Option<String>,
     buffer_size: Option<usize>,
+    resume_seconds: Option<u64>,
     tls_cert: Option<String>,
     tls_key: Option<String>,
     #[serde(default)]
@@ -973,6 +976,12 @@ impl Config {
             .and_then(|v| v.parse().ok())
             .or(yaml_config.buffer_size)
             .unwrap_or(1000);
+
+        let resume_seconds = env::var("CERTSTREAM_RESUME_SECONDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .or(yaml_config.resume_seconds)
+            .unwrap_or(0);
 
         // CT log sources are provided by the code-owned signed-catalog registry.
 
@@ -1093,6 +1102,7 @@ impl Config {
             port,
             log_level,
             buffer_size,
+            resume_seconds,
             tls_cert,
             tls_key,
             custom_logs: yaml_config.custom_logs,
@@ -1307,6 +1317,7 @@ mod tests {
             port: 8080,
             log_level: "info".to_string(),
             buffer_size: 1000,
+            resume_seconds: 0,
             tls_cert: None,
             tls_key: None,
             custom_logs: vec![],

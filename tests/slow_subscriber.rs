@@ -63,6 +63,7 @@ impl Harness {
         let shutdown = CancellationToken::new();
         let state = Arc::new(AppState {
             shutdown: shutdown.clone(),
+            resume: None,
             tx: tx.clone(),
             connections: ConnectionCounter::new(),
             limiter: Arc::clone(&limiter),

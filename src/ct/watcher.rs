@@ -312,6 +312,7 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
         rate_limiter,
         streams,
         issuer_cache: _, // RFC6962 watcher doesn't use the issuer cache (no /issuer/ endpoint).
+        resume,
     } = ctx;
     use backon::{ExponentialBuilder, Retryable};
     use serde::Deserialize;
@@ -799,6 +800,7 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                         let job_stats = Arc::clone(&stats);
                         let job_streams = Arc::clone(&streams);
                         let job_retain_leaf = filters.active();
+                        let job_resume = resume.clone();
                         let job_durable = nats.is_some();
                         let job_nats_subject = nats_subject.clone().unwrap_or_default();
                         let job_log_url: Arc<str> = Arc::from(base_url.as_str());
@@ -825,6 +827,7 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                                 messages_counter: &job_counter_messages,
                                 streams: &job_streams,
                                 retain_leaf: job_retain_leaf,
+                                resume: job_resume.as_deref(),
                             };
                             for (i, entry) in entries.into_iter().enumerate() {
                                 let cert_index = batch_start + i as u64;

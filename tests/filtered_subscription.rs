@@ -49,6 +49,7 @@ async fn start() -> Harness {
         filters: Arc::clone(&filters),
         deflate: DeflateHub::new(tx.clone(), 1024),
         shutdown: tokio_util::sync::CancellationToken::new(),
+        resume: None,
     });
 
     let app = Router::new()

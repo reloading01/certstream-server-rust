@@ -50,6 +50,15 @@ pub struct AppState {
     /// their own, so each one ends itself on this; otherwise graceful
     /// shutdown waits for the last client to leave.
     pub shutdown: CancellationToken,
+    /// Replay buffer behind `/?since=` on the lite stream; `None` when disabled.
+    pub resume: Option<Arc<crate::resume::ResumeBuffer>>,
+}
+
+/// `/?since=<seen>`: replay the lite messages a reconnecting client missed.
+#[derive(Debug, Deserialize, Default)]
+pub struct ResumeParams {
+    #[serde(default)]
+    pub since: Option<f64>,
 }
 
 /// What a streaming endpoint reads from.
@@ -158,11 +167,12 @@ pub async fn handle_full_stream(
 
 pub async fn handle_lite_stream(
     Query(params): Query<FilterParams>,
+    Query(resume): Query<ResumeParams>,
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     req: Request,
 ) -> Response {
-    upgrade(req, state, addr, StreamType::Lite, &params)
+    upgrade_with_resume(req, state, addr, StreamType::Lite, &params, resume.since)
 }
 
 pub async fn handle_domains_only(
@@ -217,11 +227,22 @@ fn handshake_key(req: &Request) -> Result<&HeaderValue, (StatusCode, &'static st
 }
 
 fn upgrade(
+    req: Request,
+    state: Arc<AppState>,
+    addr: SocketAddr,
+    stream_type: StreamType,
+    params: &FilterParams,
+) -> Response {
+    upgrade_with_resume(req, state, addr, stream_type, params, None)
+}
+
+fn upgrade_with_resume(
     mut req: Request,
     state: Arc<AppState>,
     addr: SocketAddr,
     stream_type: StreamType,
     params: &FilterParams,
+    since: Option<f64>,
 ) -> Response {
     let accept = match handshake_key(&req) {
         Ok(key) => derive_accept_key(key.as_bytes()),
@@ -258,6 +279,16 @@ fn upgrade(
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
     let compressed = matches!(feed, Feed::Deflate { .. });
+    // Only the plain firehose can be resumed: a filtered stream is a subset the
+    // buffer does not hold, and a compressed one shares a deflate context that
+    // replayed frames would desynchronise.
+    let replay = match (since, &state.resume, &feed) {
+        (Some(since), Some(buffer), Feed::Raw { filtered: None, .. }) => {
+            metrics::counter!("certstream_ws_resume_requests").increment(1);
+            Some((Arc::clone(buffer), since))
+        }
+        _ => None,
+    };
 
     let on_upgrade = hyper::upgrade::on(&mut req);
     // `guard` rides into the task rather than being released at the end of
@@ -268,7 +299,7 @@ fn upgrade(
             return;
         };
         let socket = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
-        handle_socket(socket, feed, stream_type, state, ip, guard).await;
+        handle_socket(socket, feed, stream_type, state, ip, guard, replay).await;
     });
 
     let mut response = Response::builder()
@@ -389,6 +420,7 @@ async fn handle_socket(
     state: Arc<AppState>,
     client_ip: IpAddr,
     _slot: ConnectionGuard,
+    replay: Option<(Arc<crate::resume::ResumeBuffer>, f64)>,
 ) {
     let (mut sender, mut receiver) = socket.split();
 
@@ -430,6 +462,29 @@ async fn handle_socket(
     // upper bound: any healthy client drains tens of KB in <1 s.
     const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
     let mut lag_window = LagWindow::new(std::time::Instant::now());
+
+    // The subscription already exists, so nothing published from here on is
+    // missed: send the buffer in batches until it has nothing newer, then go
+    // live. Whatever the channel dropped meanwhile was in those batches.
+    let mut replayed_lag_pending = false;
+    if let Some((buffer, since)) = replay {
+        let mut batch = buffer.since(since);
+        let mut replayed = 0u64;
+        'replay: while let Some(last) = batch.last_seq {
+            for payload in batch.payloads {
+                // A dead socket fails again on the loop's first send, which
+                // then takes the normal disconnect path.
+                if !send_with_deadline(&mut sender, Message::Text(payload), WRITE_TIMEOUT).await {
+                    break 'replay;
+                }
+                replayed += 1;
+            }
+            batch = buffer.after(last);
+        }
+        metrics::counter!("certstream_ws_resume_replayed").increment(replayed);
+        info!(ip = %client_ip, since, replayed, "resumed lite stream");
+        replayed_lag_pending = true;
+    }
 
     // Helper: send with timeout. Returns false on send error OR timeout,
     // which the caller uses to break the loop.
@@ -501,7 +556,12 @@ async fn handle_socket(
                 }
             }
 
-            step = feed.next(stream_type) => {
+            mut step = feed.next(stream_type) => {
+                // Lag reported on the first receive after a replay is the
+                // backlog the replay already covered.
+                if std::mem::take(&mut replayed_lag_pending) && step.lost > 0 {
+                    step.lost = 0;
+                }
                 if step.lost > 0 {
                     debug!(lagged = step.lost, ip = %client_ip, "client lagged, skipping messages");
                     metrics::counter!("certstream_ws_messages_lagged").increment(step.lost);
