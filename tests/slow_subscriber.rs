@@ -245,6 +245,52 @@ async fn websocket_subscriber_over_its_drop_budget_is_disconnected() {
     );
 }
 
+/// A compressing subscriber reads a second channel, and what the compressor
+/// task missed never reaches that channel. The subscriber lost it all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn loss_in_the_compressor_counts_against_the_drop_budget() {
+    let h = Harness::start().await;
+
+    let request = ws_request(h.addr)
+        .replace("\r\n\r\n", "\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n");
+    let mut sock = connect(h.addr, &request);
+    let head = read_response_head(&mut sock);
+    assert!(head.contains("permessage-deflate"), "got:\n{head}");
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    h.burst(HOPELESS_BURST * 4);
+
+    let (_, closed) =
+        tokio::task::spawn_blocking(move || read_until_end(&mut sock, Duration::from_secs(5)))
+            .await
+            .unwrap();
+    assert!(closed, "messages lost before compression must be charged");
+    assert_eq!(h.await_no_connections().await, 0);
+}
+
+/// Messages the filter dispatcher missed must not stay unreported until the
+/// next certificate happens to match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn loss_in_the_filter_dispatcher_is_charged_without_waiting_for_a_match() {
+    let h = Harness::start().await;
+
+    let request = ws_request(h.addr).replace("GET / ", "GET /?domain=example.com ");
+    let mut sock = connect(h.addr, &request);
+    assert!(read_response_head(&mut sock).starts_with("HTTP/1.1 101"));
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    h.burst(HOPELESS_BURST * 4);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Wakes the connection the way the periodic ping does.
+    sock.write_all(&[0x8a, 0x80, 0, 0, 0, 0]).unwrap();
+
+    let (_, closed) =
+        tokio::task::spawn_blocking(move || read_until_end(&mut sock, Duration::from_secs(5)))
+            .await
+            .unwrap();
+    assert!(closed, "the loss must be charged although nothing matched");
+}
+
 /// SSE's counterpart, plus the part a consumer can actually see: the gap is
 /// announced on the wire before the stream ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

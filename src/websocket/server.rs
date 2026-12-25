@@ -278,7 +278,7 @@ fn upgrade_with_resume(
             drop(rx);
             Feed::Deflate {
                 seat: state.deflate.subscribe(stream_type.format()),
-                synced: false,
+                sync: DeflateSync::Joining,
             }
         }
         Ok(sub) => {
@@ -364,9 +364,18 @@ enum Feed {
         rx: broadcast::Receiver<Arc<PreSerializedMessage>>,
         filtered: Option<crate::filter::Subscription>,
     },
-    /// The shared compressed stream. `synced` is false until the connection
-    /// reaches a compressor reset, and again after it loses a message.
-    Deflate { seat: deflate::Seat, synced: bool },
+    /// The shared compressed stream.
+    Deflate { seat: deflate::Seat, sync: DeflateSync },
+}
+
+/// Whether a connection can decode the next compressed message. Only a
+/// compressor reset makes it able to.
+enum DeflateSync {
+    /// New connection. What it skips was published before it could follow.
+    Joining,
+    Synced,
+    /// It lost messages, and loses more until the next reset.
+    Lost,
 }
 
 /// The outcome of waiting on a [`Feed`].
@@ -380,36 +389,44 @@ struct Step {
 impl Feed {
     /// Cancel-safe: the only await is the channel receive.
     async fn next(&mut self, stream_type: StreamType) -> Step {
-        let mut step = Step { send: None, lost: 0, closed: false };
+        // Before waiting: the next match of a filter can be hours away.
+        let lost = match self {
+            Self::Raw { filtered: Some(sub), .. } => sub.upstream_gap.take(),
+            Self::Raw { filtered: None, .. } => 0,
+            Self::Deflate { seat, .. } => seat.upstream_gap.take(),
+        };
+        let mut step = Step { send: None, lost, closed: false };
+        if lost > 0 {
+            return step;
+        }
         match self {
-            Self::Raw { rx, filtered } => {
-                let result = rx.recv().await;
-                if let Some(sub) = filtered.as_mut() {
-                    step.lost += sub.take_upstream_gap();
-                }
-                match result {
-                    Ok(msg) => {
-                        // Pre-validated Utf8Bytes: cloning is a refcount bump
-                        // on the shared Bytes, no per-client copy or UTF-8 scan.
-                        let text = stream_type.payload(&msg);
-                        if !text.is_empty() {
-                            step.send = Some(Message::Text(text.clone()));
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(n)) => step.lost += n,
-                    Err(broadcast::error::RecvError::Closed) => step.closed = true,
-                }
-            }
-            Self::Deflate { seat, synced } => match seat.rx.recv().await {
+            Self::Raw { rx, .. } => match rx.recv().await {
                 Ok(msg) => {
-                    *synced |= msg.boundary;
+                    // Pre-validated Utf8Bytes: cloning is a refcount bump
+                    // on the shared Bytes, no per-client copy or UTF-8 scan.
+                    let text = stream_type.payload(&msg);
+                    if !text.is_empty() {
+                        step.send = Some(Message::Text(text.clone()));
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => step.lost = n,
+                Err(broadcast::error::RecvError::Closed) => step.closed = true,
+            },
+            Self::Deflate { seat, sync } => match seat.rx.recv().await {
+                Ok(msg) => {
+                    if msg.boundary {
+                        *sync = DeflateSync::Synced;
+                    }
                     let payload = msg.payload(stream_type.format());
-                    if *synced && !payload.is_empty() {
-                        step.send = Some(compressed_text(payload.clone()));
+                    match sync {
+                        _ if payload.is_empty() => {}
+                        DeflateSync::Joining => {}
+                        DeflateSync::Synced => step.send = Some(compressed_text(payload.clone())),
+                        DeflateSync::Lost => step.lost = 1,
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    *synced = false;
+                    *sync = DeflateSync::Lost;
                     step.lost = n;
                 }
                 Err(broadcast::error::RecvError::Closed) => step.closed = true,
@@ -684,6 +701,41 @@ mod tests {
             }
             other => panic!("expected Lagged, got {other:?}"),
         }
+    }
+
+    /// After its own lag a compressed connection also skips what comes before
+    /// the next compressor reset. Those messages are lost like the others.
+    #[tokio::test]
+    async fn messages_skipped_while_resyncing_are_reported_as_lost() {
+        let (tx, _rx) = broadcast::channel(1024);
+        let hub = DeflateHub::new(tx.clone(), 4);
+        let mut feed = Feed::Deflate { seat: hub.subscribe(deflate::Format::Lite), sync: DeflateSync::Joining };
+        let publish = |count: usize| {
+            for _ in 0..count {
+                let text = Utf8Bytes::from_static("a lite payload");
+                let _ = tx.send(Arc::new(PreSerializedMessage {
+                    full: text.clone(),
+                    lite: text.clone(),
+                    domains_only: text.clone(),
+                    v2: text,
+                    leaf: None,
+                }));
+            }
+        };
+
+        publish(1);
+        assert!(feed.next(StreamType::Lite).await.send.is_some());
+        // Ten through a channel of four, all before the next reset.
+        publish(10);
+        let mut lost = 0;
+        while lost < 10 {
+            let step = timeout(Duration::from_secs(1), feed.next(StreamType::Lite))
+                .await
+                .unwrap_or_else(|_| panic!("10 messages were lost, {lost} reported"));
+            assert!(step.send.is_none());
+            lost += step.lost;
+        }
+        assert_eq!(lost, 10);
     }
 
     /// The failed-upgrade path. axum's `on_upgrade` drops the callback

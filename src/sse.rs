@@ -186,7 +186,7 @@ impl futures_util::Stream for SseStreamWrapper {
         // from the consumer's side a message the dispatcher never matched and
         // one this connection could not keep up with are both gaps.
         if let Some(sub) = self.filtered.as_mut()
-            && let dropped = sub.take_upstream_gap()
+            && let dropped = sub.upstream_gap.take()
             && dropped > 0
         {
             metrics::counter!("certstream_sse_messages_lagged").increment(dropped);

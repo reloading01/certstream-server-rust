@@ -9,7 +9,7 @@
 //! received, which is the only thing its decompressor's window has to agree
 //! with.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -18,6 +18,7 @@ use parking_lot::Mutex;
 use tokio::sync::broadcast;
 use tracing::{debug, info};
 
+use crate::lag_policy::UpstreamGap;
 use crate::models::PreSerializedMessage;
 
 /// Messages between compressor resets. Longer epochs compress better and make
@@ -165,6 +166,8 @@ pub struct DeflateHub {
     out: broadcast::Sender<Arc<DeflatedMessage>>,
     dispatching: Mutex<bool>,
     seats: [AtomicUsize; 4],
+    /// Messages the task missed, and so every subscriber with it.
+    upstream_gap: Arc<AtomicU64>,
 }
 
 /// A compressing subscriber. Holding it keeps its format compressed.
@@ -172,6 +175,7 @@ pub struct Seat {
     hub: Arc<DeflateHub>,
     format: Format,
     pub rx: broadcast::Receiver<Arc<DeflatedMessage>>,
+    pub upstream_gap: UpstreamGap,
 }
 
 impl Drop for Seat {
@@ -187,6 +191,7 @@ impl DeflateHub {
             out: broadcast::channel(capacity).0,
             dispatching: Mutex::new(false),
             seats: Default::default(),
+            upstream_gap: Default::default(),
         })
     }
 
@@ -197,6 +202,7 @@ impl DeflateHub {
             hub: Arc::clone(self),
             format,
             rx: self.out.subscribe(),
+            upstream_gap: UpstreamGap::new(&self.upstream_gap),
         };
         if !*dispatching {
             *dispatching = true;
@@ -215,6 +221,7 @@ impl DeflateHub {
                     Ok(msg) => msg,
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         metrics::counter!("certstream_deflate_dispatch_lagged").increment(n);
+                        self.upstream_gap.fetch_add(n, Ordering::Relaxed);
                         encoder.reset_next();
                         continue;
                     }

@@ -4,6 +4,8 @@
 //! `Lagged(n)` signal when a subscriber can't keep up, and both need the same
 //! answer to "when do we stop pretending this client is following the stream".
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Length of the rolling window missed messages are counted over.
@@ -50,6 +52,32 @@ impl LagWindow {
 
     pub fn dropped_in_window(&self) -> u64 {
         self.dropped
+    }
+}
+
+/// One subscriber's view of what a shared dispatcher task (filters,
+/// compression) lost before the message could reach the subscriber's channel.
+/// Its own channel cannot show that loss.
+pub struct UpstreamGap {
+    total: Arc<AtomicU64>,
+    seen: u64,
+}
+
+impl UpstreamGap {
+    /// Starts at the current total, so a subscriber is only ever told about
+    /// losses that happened while it was connected.
+    pub fn new(total: &Arc<AtomicU64>) -> Self {
+        Self {
+            seen: total.load(Ordering::Relaxed),
+            total: Arc::clone(total),
+        }
+    }
+
+    /// Messages lost since this was last called. Zero when the dispatcher has
+    /// kept up, which is the normal case.
+    pub fn take(&mut self) -> u64 {
+        let total = self.total.load(Ordering::Relaxed);
+        total - std::mem::replace(&mut self.seen, total)
     }
 }
 

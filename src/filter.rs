@@ -18,6 +18,7 @@ use parking_lot::Mutex;
 use tokio::sync::broadcast;
 use tracing::{debug, error, info};
 
+use crate::lag_policy::UpstreamGap;
 use crate::models::{LeafCert, PreSerializedMessage};
 
 /// Terms one subscriber may give per field. A filter is a watchlist, not a
@@ -253,8 +254,7 @@ struct HubInner {
 /// closes the group.
 pub struct Subscription {
     pub rx: broadcast::Receiver<Arc<PreSerializedMessage>>,
-    upstream_gap: Arc<AtomicU64>,
-    seen_gap: u64,
+    pub upstream_gap: UpstreamGap,
     hub: Arc<FilterHub>,
     key: String,
     client: Option<IpAddr>,
@@ -274,17 +274,6 @@ impl Drop for Subscription {
             }
         }
         metrics::gauge!("certstream_filter_groups").set(inner.groups.len() as f64);
-    }
-}
-
-impl Subscription {
-    /// Certificates lost upstream since this was last called. Zero when the
-    /// dispatcher has kept up, which is the normal case.
-    pub fn take_upstream_gap(&mut self) -> u64 {
-        let total = self.upstream_gap.load(Ordering::Relaxed);
-        let delta = total.saturating_sub(self.seen_gap);
-        self.seen_gap = total;
-        delta
     }
 }
 
@@ -357,10 +346,7 @@ impl FilterHub {
         group.seats.push(client);
         let subscription = Subscription {
             rx: group.tx.subscribe(),
-            // Seeded with the current value so a subscriber is only ever told
-            // about gaps that happened while it was connected.
-            upstream_gap: Arc::clone(&group.upstream_gap),
-            seen_gap: group.upstream_gap.load(Ordering::Relaxed),
+            upstream_gap: UpstreamGap::new(&group.upstream_gap),
             hub: Arc::clone(self),
             key,
             client,
@@ -623,8 +609,8 @@ mod tests {
 
         let mut a = hub.subscribe(filter(Some("example.com"), None), LOCAL).unwrap();
         let mut b = hub.subscribe(filter(Some("other.org"), None), LOCAL).unwrap();
-        assert_eq!(a.take_upstream_gap(), 0);
-        assert_eq!(b.take_upstream_gap(), 0);
+        assert_eq!(a.upstream_gap.take(), 0);
+        assert_eq!(b.upstream_gap.take(), 0);
 
         // What the dispatcher does when it lags: every group might have
         // wanted the messages that were lost before matching.
@@ -632,9 +618,9 @@ mod tests {
             group.upstream_gap.fetch_add(7, Ordering::Relaxed);
         }
 
-        assert_eq!(a.take_upstream_gap(), 7);
-        assert_eq!(b.take_upstream_gap(), 7, "each group must be told");
-        assert_eq!(a.take_upstream_gap(), 0, "a gap is reported once");
+        assert_eq!(a.upstream_gap.take(), 7);
+        assert_eq!(b.upstream_gap.take(), 7, "each group must be told");
+        assert_eq!(a.upstream_gap.take(), 0, "a gap is reported once");
     }
 
     /// A subscriber must not be blamed for loss that happened before it
@@ -648,10 +634,10 @@ mod tests {
         for group in hub.inner.lock().groups.values() {
             group.upstream_gap.fetch_add(5, Ordering::Relaxed);
         }
-        assert_eq!(first.take_upstream_gap(), 5);
+        assert_eq!(first.upstream_gap.take(), 5);
 
         let mut late = hub.subscribe(filter(Some("example.com"), None), LOCAL).unwrap();
-        assert_eq!(late.take_upstream_gap(), 0);
+        assert_eq!(late.upstream_gap.take(), 0);
     }
 
     #[tokio::test]
