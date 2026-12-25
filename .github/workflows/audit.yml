@@ -1,0 +1,28 @@
+name: Audit
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install cargo-audit
+        run: cargo install --locked cargo-audit@0.23.0
+
+      # Ignored because no compatible fix exists and the affected code is not
+      # reached: rsa and crypto-bigint only verify with public keys here, and
+      # curve25519-dalek 4.x enables AVX-512 on nightly builds only.
+      - name: Audit
+        run: >-
+          cargo audit
+          --ignore RUSTSEC-2023-0071
+          --ignore RUSTSEC-2026-0387
+          --ignore RUSTSEC-2026-0620
