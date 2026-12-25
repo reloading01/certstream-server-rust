@@ -1392,23 +1392,21 @@ impl Config {
             }
         }
 
-        if self.has_tls() {
-            if let Some(ref cert) = self.tls_cert
-                && !Path::new(cert).exists()
-            {
-                errors.push(ConfigValidationError {
-                    field: "tls_cert".to_string(),
-                    message: format!("TLS certificate file not found: {}", cert),
-                });
-            }
-            if let Some(ref key) = self.tls_key
-                && !Path::new(key).exists()
-            {
-                errors.push(ConfigValidationError {
-                    field: "tls_key".to_string(),
-                    message: format!("TLS key file not found: {}", key),
-                });
-            }
+        for (field, path, other) in [
+            ("tls_cert", &self.tls_cert, &self.tls_key),
+            ("tls_key", &self.tls_key, &self.tls_cert),
+        ] {
+            let message = match path {
+                Some(path) if !Path::new(path).exists() => format!("TLS file not found: {path}"),
+                None if other.is_some() => {
+                    "TLS needs both tls_cert and tls_key, and this one is not set".to_string()
+                }
+                _ => continue,
+            };
+            errors.push(ConfigValidationError {
+                field: field.to_string(),
+                message,
+            });
         }
 
         errors.extend(check_access(&self.connection_limit, &self.rate_limit, &self.auth));
@@ -1961,6 +1959,21 @@ port: 9090
             ..test_config()
         };
         assert!(!config.has_tls());
+    }
+
+    #[test]
+    fn half_a_tls_pair_is_refused() {
+        // Both name a file that exists, so only the missing half is wrong.
+        let file = Some("Cargo.toml".to_string());
+        for (tls_cert, tls_key, missing) in
+            [(file.clone(), None, "tls_key"), (None, file.clone(), "tls_cert")]
+        {
+            let config = Config { tls_cert, tls_key, ..test_config() };
+            let errors = config.validate().unwrap_err();
+            assert!(errors.iter().any(|e| e.field == missing), "{errors:?}");
+        }
+        let both = Config { tls_cert: file.clone(), tls_key: file, ..test_config() };
+        assert!(both.validate().is_ok());
     }
 
     #[test]
