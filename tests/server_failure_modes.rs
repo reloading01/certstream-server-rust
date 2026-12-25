@@ -111,38 +111,75 @@ fn occupied_port_no_panic() {
     );
 }
 
-/// Config file with garbage YAML — must not panic on load (this path goes
-/// through serde_yaml which we wrap in a warn!() handler).
-#[test]
-fn garbage_config_no_panic() {
-    let dir = empty_dir("bad-cfg");
-
-    std::fs::write(dir.join("config.yaml"), "this: is: not: valid: yaml: ::").unwrap();
-
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-
-    let mut child = server(&dir)
-        .env("CERTSTREAM_PORT", port.to_string())
-        .arg("--dry-run")
-        .stderr(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .spawn()
+/// `--validate-config` output, stdout and stderr together, and the exit code.
+fn validate(dir: &Path, env: &[(&str, &str)]) -> (Option<i32>, String) {
+    let out = server(dir)
+        .env_remove("CERTSTREAM_HOST")
+        .envs(env.iter().copied())
+        .arg("--validate-config")
+        .output()
         .expect("spawn");
+    let text = [out.stdout, out.stderr].concat();
+    (out.status.code(), String::from_utf8_lossy(&text).into_owned())
+}
 
-    // It should boot anyway (falling back to defaults). Give it 5 s and kill.
-    std::thread::sleep(Duration::from_secs(2));
-    let _ = child.kill();
-    let out = child.wait_with_output().unwrap();
+/// Starting on the defaults would drop the auth and limits the file sets.
+#[test]
+fn an_unusable_config_file_stops_the_server() {
+    let dir = empty_dir("unusable-cfg");
+    let secured = "auth: {enabled: true, tokens: [s3cret]}\n";
+    std::fs::write(dir.join("syntax.yaml"), "this: is: not: valid: yaml: ::").unwrap();
+    std::fs::write(dir.join("type.yaml"), format!("{secured}buffer_size: many\n")).unwrap();
+    std::fs::write(dir.join("bytes.yaml"), b"auth: {tokens: [\xff]}\n").unwrap();
+    std::fs::create_dir(dir.join("directory.yaml")).unwrap();
+
+    for name in ["syntax.yaml", "type.yaml", "bytes.yaml", "directory.yaml", "missing.yaml"] {
+        let path = dir.join(name);
+        let (code, text) = validate(&dir, &[("CERTSTREAM_CONFIG", path.to_str().unwrap())]);
+        assert_eq!(code, Some(1), "{name}: {text}");
+        assert!(text.contains(name), "{name} is not named as the cause: {text}");
+    }
+
+    let out = server(&dir)
+        .env("CERTSTREAM_CONFIG", dir.join("type.yaml"))
+        .arg("--dry-run")
+        .output()
+        .expect("spawn");
     let stderr = String::from_utf8_lossy(&out.stderr);
-
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("buffer_size") && !stderr.contains("panicked at"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
+}
 
-    assert!(
-        !stderr.contains("panicked at"),
-        "bad YAML must not panic. stderr:\n{stderr}"
-    );
+/// Without `CERTSTREAM_CONFIG` a missing file means defaults, and so does the
+/// directory Docker creates for a bind mount whose source does not exist. A
+/// file that is there still has to be readable.
+#[test]
+fn the_default_config_path_may_be_absent_but_not_unusable() {
+    let dir = empty_dir("default-cfg");
+    let path = dir.join("config.yaml");
+    let run = || {
+        let out = server(&dir)
+            .env_remove("CERTSTREAM_CONFIG")
+            .arg("--validate-config")
+            .output()
+            .expect("spawn");
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+
+    std::fs::write(&path, "buffer_size: many\n").unwrap();
+    let (code, stderr) = run();
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("config.yaml"), "{stderr}");
+
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(run().0, Some(0));
+
+    std::fs::create_dir(&path).unwrap();
+    let (code, stderr) = run();
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("config.yaml: is a directory"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `ct_log.state_recovery: fail` must refuse to start on a state file it

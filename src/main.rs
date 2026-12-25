@@ -162,6 +162,7 @@ async fn main() {
     // `--export-metrics` and `--dry-run` are still allowed to skip
     // because they're operator probes, not real servers.
     if !cli_args.export_metrics && let Err(errors) = config.validate() {
+        print_config_warnings(&config);
         eprintln!("Configuration validation failed:");
         for err in errors {
             eprintln!("  - {}: {}", err.field, err.message);
@@ -197,6 +198,9 @@ async fn main() {
         .init();
 
     info!("starting certstream-server-rust v{}", VERSION);
+    for warning in &config.load_warnings {
+        warn!(setting = %warning.field, "configuration: {}", warning.message);
+    }
 
     let shutdown_token = CancellationToken::new();
     let started_at = std::time::Instant::now();
@@ -1619,8 +1623,15 @@ async fn handler_404() -> impl IntoResponse {
     )
 }
 
+fn print_config_warnings(config: &Config) {
+    for warning in &config.load_warnings {
+        eprintln!("WARNING: {}: {}", warning.field, warning.message);
+    }
+}
+
 fn print_config_validation(config: &Config) {
     println!("Validating configuration...");
+    print_config_warnings(config);
     match config.validate() {
         Ok(()) => {
             println!("Configuration is valid.");

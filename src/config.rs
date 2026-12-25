@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use std::env;
 use std::fs;
+use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -899,6 +900,10 @@ pub struct Config {
     pub streams: StreamConfig,
     pub dedup: DedupConfig,
     pub config_path: Option<String>,
+    /// What was wrong with the sources this was loaded from; `validate`
+    /// reports the errors.
+    pub load_errors: Vec<ConfigValidationError>,
+    pub load_warnings: Vec<ConfigValidationError>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -937,12 +942,7 @@ struct YamlConfig {
     dedup: Option<DedupConfig>,
 }
 
-struct YamlConfigWithPath {
-    config: YamlConfig,
-    path: Option<String>,
-}
-
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ConfigValidationError {
     pub field: String,
     pub message: String,
@@ -950,9 +950,9 @@ pub struct ConfigValidationError {
 
 impl Config {
     pub fn load() -> Self {
-        let yaml_result = Self::load_yaml();
-        let yaml_config = yaml_result.config;
-        let config_path = yaml_result.path;
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+        let (yaml_config, config_path) = Self::load_yaml(&mut errors, &mut warnings);
 
         let host = env::var("CERTSTREAM_HOST")
             .ok()
@@ -1119,11 +1119,13 @@ impl Config {
             streams,
             dedup,
             config_path,
+            load_errors: errors,
+            load_warnings: warnings,
         }
     }
 
     pub fn validate(&self) -> Result<(), Vec<ConfigValidationError>> {
-        let mut errors = Vec::new();
+        let mut errors = self.load_errors.clone();
 
         if let Err(message) = crate::middleware::TrustedProxies::parse(&self.trusted_proxies) {
             errors.push(ConfigValidationError {
@@ -1270,36 +1272,50 @@ impl Config {
         }
     }
 
-    fn load_yaml() -> YamlConfigWithPath {
-        let config_paths = [
-            env::var("CERTSTREAM_CONFIG").ok(),
-            Some("config.yaml".to_string()),
-            Some("config.yml".to_string()),
-            Some("/etc/certstream/config.yaml".to_string()),
-        ];
+    /// Reads the file named by `CERTSTREAM_CONFIG`, or else the first default
+    /// path that exists. A file that is there but unusable is an error: the
+    /// defaults have no auth and no limits.
+    fn load_yaml(
+        errors: &mut Vec<ConfigValidationError>,
+        warnings: &mut Vec<ConfigValidationError>,
+    ) -> (YamlConfig, Option<String>) {
+        let explicit = env::var("CERTSTREAM_CONFIG")
+            .ok()
+            .filter(|path| !path.trim().is_empty());
+        let candidates = match &explicit {
+            Some(path) => vec![path.as_str()],
+            None => vec!["config.yaml", "config.yml", "/etc/certstream/config.yaml"],
+        };
 
-        for path in config_paths.into_iter().flatten() {
-            if Path::new(&path).exists()
-                && let Ok(content) = fs::read_to_string(&path)
-            {
-                match serde_yaml::from_str::<YamlConfig>(&content) {
-                    Ok(config) => {
-                        return YamlConfigWithPath {
-                            config,
-                            path: Some(path),
-                        };
+        for path in candidates {
+            let parsed = match fs::read_to_string(path) {
+                Ok(content) => serde_yaml::from_str(&content).map_err(|e| e.to_string()),
+                Err(e) if explicit.is_none() => match e.kind() {
+                    ErrorKind::NotFound | ErrorKind::NotADirectory => continue,
+                    ErrorKind::IsADirectory => {
+                        warnings.push(ConfigValidationError {
+                            field: path.to_string(),
+                            message: "is a directory, skipped. Docker creates one when the \
+                                      file named in a bind mount does not exist"
+                                .to_string(),
+                        });
+                        continue;
                     }
-                    Err(e) => {
-                        eprintln!("WARNING: failed to parse {}: {}", path, e);
-                    }
-                }
-            }
+                    _ => Err(e.to_string()),
+                },
+                Err(e) => Err(e.to_string()),
+            };
+            let config = parsed.unwrap_or_else(|message| {
+                errors.push(ConfigValidationError {
+                    field: path.to_string(),
+                    message,
+                });
+                YamlConfig::default()
+            });
+            return (config, Some(path.to_string()));
         }
 
-        YamlConfigWithPath {
-            config: YamlConfig::default(),
-            path: None,
-        }
+        (YamlConfig::default(), None)
     }
 
     pub fn has_tls(&self) -> bool {
@@ -1334,6 +1350,8 @@ mod tests {
             streams: StreamConfig::default(),
             dedup: DedupConfig::default(),
             config_path: None,
+            load_errors: Vec::new(),
+            load_warnings: Vec::new(),
         }
     }
 

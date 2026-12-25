@@ -18,6 +18,9 @@ services:
       - CERTSTREAM_BUFFER_SIZE=${BUFFER_SIZE:-1000}
       - CERTSTREAM_SSE_ENABLED=${SSE_ENABLED:-true}
     volumes:
+      # Optional: cp config.example.yaml config.yaml before the first start.
+      # Without the file Docker creates an empty directory of that name, which
+      # the server skips with a warning; remove it before adding the file.
       - ./config.yaml:/etc/certstream/config.yaml:ro
     restart: unless-stopped
     healthcheck:
