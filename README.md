@@ -27,7 +27,7 @@ Key features:
 - Prometheus metrics and health endpoints
 - Optional REST API with certificate lookup
 - Pre-serialized broadcast payloads and SIMD JSON
-- Single static binary; it only needs the system CA certificates
+- Single binary; it only needs the system CA certificates
 
 ## Documentation
 
