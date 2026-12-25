@@ -7,6 +7,8 @@ use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::str::FromStr;
+use tracing::level_filters::LevelFilter;
+use tracing_subscriber::EnvFilter;
 
 /// Applies `CERTSTREAM_*` variables over the YAML values and collects what was
 /// wrong with either. A blank variable counts as unset: an undefined `${VAR}`
@@ -168,13 +170,40 @@ fn check_access(
         });
     }
 
-    if rate_limit.enabled && rate_limit.refill_rate <= 0.0 {
-        errors.push(ConfigValidationError {
-            field: "rate_limit.refill_rate".to_string(),
-            message: "Refill rate must be positive".to_string(),
-        });
+    if rate_limit.enabled {
+        if rate_limit.refill_rate.is_nan() || rate_limit.refill_rate <= 0.0 {
+            errors.push(ConfigValidationError {
+                field: "rate_limit.refill_rate".to_string(),
+                message: "Refill rate must be positive".to_string(),
+            });
+        }
+        for (field, value) in [
+            ("rate_limit.max_tokens", rate_limit.max_tokens),
+            ("rate_limit.burst", rate_limit.burst),
+        ] {
+            if value.is_nan() {
+                errors.push(ConfigValidationError {
+                    field: field.to_string(),
+                    message: "Must be a number".to_string(),
+                });
+            }
+        }
     }
     errors
+}
+
+/// A word the filter does not know as a level is taken for a module name, so a
+/// misspelled level parses and then hides every line.
+fn is_log_filter(filter: &str) -> bool {
+    let bare: Vec<&str> = filter
+        .split(',')
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && !d.contains(['=', '[']))
+        .collect();
+    let known = |d: &&str| {
+        d.parse::<LevelFilter>().is_ok() || d.starts_with("certstream_server_rust")
+    };
+    EnvFilter::try_new(filter).is_ok() && (bare.is_empty() || bare.iter().any(known))
 }
 
 fn parse_host(raw: &str) -> Option<IpAddr> {
@@ -716,6 +745,9 @@ pub const MAX_START_OVERLAP_LEAVES: u64 = 100_000;
 pub const MAX_PARTIAL_TILE_WAIT_SECS: u64 = 600;
 pub const MIN_CATCHUP_LAG_ENTRIES: u64 = 10_000;
 pub const MIN_CATCHUP_LAG_SECS: u64 = 300;
+/// An idle log is asked for its head this often at most; the head request does
+/// not go through the operator rate limit.
+const MIN_POLL_INTERVAL_MS: u64 = 100;
 
 /// Split a comma-separated env value into operator names, dropping blanks so
 /// `"digicert,"` and `"digicert, ,geomys"` behave like the obvious YAML list.
@@ -1216,7 +1248,10 @@ impl Config {
             v.parse().ok()
         });
 
-        let mut log_level = yaml_config.log_level.unwrap_or_else(|| "info".to_string());
+        let mut log_level = yaml_config
+            .log_level
+            .filter(|level| !level.trim().is_empty())
+            .unwrap_or_else(|| "info".to_string());
         env.set(&mut log_level, "CERTSTREAM_LOG_LEVEL");
 
         let mut buffer_size = yaml_config.buffer_size.unwrap_or(1000);
@@ -1277,6 +1312,25 @@ impl Config {
         env.set_list(&mut ct_log.excluded_operators, "CERTSTREAM_CT_LOG_EXCLUDED_OPERATORS");
         env.set_list(&mut ct_log.excluded_logs, "CERTSTREAM_CT_LOG_EXCLUDED_LOGS");
 
+        let mut custom_logs = yaml_config.custom_logs;
+        let mut static_logs = yaml_config.static_logs;
+        let per_log = custom_logs
+            .iter_mut()
+            .map(|log| ("custom_logs.poll_interval_ms", &mut log.poll_interval_ms))
+            .chain(
+                static_logs
+                    .iter_mut()
+                    .map(|log| ("static_logs.poll_interval_ms", &mut log.poll_interval_ms)),
+            )
+            .filter_map(|(field, ms)| Some((field, ms.as_mut()?)));
+        for (field, ms) in per_log.chain([("ct_log.poll_interval_ms", &mut ct_log.poll_interval_ms)])
+        {
+            if *ms < MIN_POLL_INTERVAL_MS {
+                env.warn(field, &format!("{ms} is below the minimum, using {MIN_POLL_INTERVAL_MS}"));
+                *ms = MIN_POLL_INTERVAL_MS;
+            }
+        }
+
         let mut connection_limit = yaml_config.connection_limit.unwrap_or_default();
 
         let mut trusted_proxies = yaml_config.trusted_proxies;
@@ -1321,8 +1375,8 @@ impl Config {
             resume_seconds,
             tls_cert,
             tls_key,
-            custom_logs: yaml_config.custom_logs,
-            static_logs: yaml_config.static_logs,
+            custom_logs,
+            static_logs,
             protocols,
             ct_log,
             connection_limit,
@@ -1362,6 +1416,29 @@ impl Config {
                 field: "buffer_size".to_string(),
                 message: "Buffer size must be greater than 0".to_string(),
             });
+        }
+
+        if !is_log_filter(&self.log_level) {
+            errors.push(ConfigValidationError {
+                field: "log_level".to_string(),
+                message: format!(
+                    "`{}` is not a log level; use error, warn, info, debug, trace or off",
+                    self.log_level
+                ),
+            });
+        }
+
+        for (field, is_zero) in [
+            ("ct_log.request_timeout_secs", self.ct_log.request_timeout_secs == 0),
+            ("ct_log.health_check_interval_secs", self.ct_log.health_check_interval_secs == 0),
+            ("nats.queue_depth", self.nats.enabled && self.nats.queue_depth == 0),
+        ] {
+            if is_zero {
+                errors.push(ConfigValidationError {
+                    field: field.to_string(),
+                    message: "Must be greater than 0".to_string(),
+                });
+            }
         }
 
         // A names tile carries names, not a certificate. There is nothing to
@@ -1959,6 +2036,66 @@ port: 9090
             ..test_config()
         };
         assert!(!config.has_tls());
+    }
+
+    #[test]
+    fn numbers_that_break_the_server_are_refused() {
+        for (yaml, field) in [
+            ("ct_log: {request_timeout_secs: 0}", "ct_log.request_timeout_secs"),
+            ("ct_log: {health_check_interval_secs: 0}", "ct_log.health_check_interval_secs"),
+            ("nats: {enabled: true, queue_depth: 0}", "nats.queue_depth"),
+            ("rate_limit: {enabled: true, refill_rate: .nan}", "rate_limit.refill_rate"),
+            ("rate_limit: {enabled: true, max_tokens: .nan}", "rate_limit.max_tokens"),
+            ("rate_limit: {enabled: true, burst: .nan}", "rate_limit.burst"),
+        ] {
+            let errors = Config::from_yaml(yaml).validate().err().unwrap_or_default();
+            assert!(errors.iter().any(|e| e.field == field), "{yaml}: {errors:?}");
+        }
+        for fine in [
+            "nats: {enabled: false, queue_depth: 0}",
+            "rate_limit: {enabled: false, refill_rate: .nan}",
+            // Written to switch the token bucket off and keep the window.
+            "rate_limit: {enabled: true, max_tokens: .inf}",
+        ] {
+            assert!(Config::from_yaml(fine).validate().is_ok(), "{fine}");
+        }
+    }
+
+    #[test]
+    fn a_zero_poll_interval_is_raised_to_the_minimum() {
+        let log = "{name: A, url: 'https://a.example', poll_interval_ms: 0}";
+        let config = Config::from_yaml(&format!(
+            "ct_log: {{poll_interval_ms: 0}}\ncustom_logs: [{log}]\nstatic_logs: [{log}]\n"
+        ));
+        assert_eq!(config.ct_log.poll_interval_ms, 100);
+        assert_eq!(config.custom_logs[0].poll_interval_ms, Some(100));
+        assert_eq!(config.static_logs[0].poll_interval_ms, Some(100));
+        assert_eq!(config.load_warnings.len(), 3);
+        assert!(config.validate().is_ok());
+
+        let kept = Config::from_yaml("ct_log: {poll_interval_ms: 250}");
+        assert_eq!(kept.ct_log.poll_interval_ms, 250);
+        assert!(kept.load_warnings.is_empty());
+    }
+
+    #[test]
+    fn a_log_level_that_would_silence_the_log_is_refused() {
+        for bad in ["inf", "warning", "debgu", "info,hyper=loud"] {
+            let config = Config { log_level: bad.to_string(), ..test_config() };
+            let errors = config.validate().err().unwrap_or_default();
+            assert!(errors.iter().any(|e| e.field == "log_level"), "{bad}");
+        }
+        for good in [
+            "INFO",
+            "off",
+            "certstream_server_rust=debug,info",
+            "warn,certstream_server_rust::ct=trace",
+            "certstream_server_rust",
+        ] {
+            let config = Config { log_level: good.to_string(), ..test_config() };
+            assert!(config.validate().is_ok(), "{good}");
+        }
+        assert_eq!(Config::from_yaml("log_level: ''").log_level, "info");
     }
 
     #[test]
