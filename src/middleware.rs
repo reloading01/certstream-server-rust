@@ -356,11 +356,13 @@ impl Drop for ConnectionGuard {
 /// Length mismatch short-circuits per entry (the length itself is not secret),
 /// but byte comparison runs in fixed time so an attacker can't distinguish
 /// near-matches via response timing.
+/// An empty `target` never matches: it is what a blank header sends.
 fn ct_contains(list: &[String], target: &[u8]) -> bool {
-    list.iter().any(|stored| {
-        let sb = stored.as_bytes();
-        sb.len() == target.len() && sb.ct_eq(target).into()
-    })
+    !target.is_empty()
+        && list.iter().any(|stored| {
+            let sb = stored.as_bytes();
+            sb.len() == target.len() && sb.ct_eq(target).into()
+        })
 }
 
 #[derive(Clone)]
@@ -671,6 +673,15 @@ mod tests {
         assert!(!auth.validate(Some("wrong-token")));
         assert!(!auth.validate(Some("SECRET-TOKEN"))); // case-sensitive
         assert!(!auth.validate(Some("secret-token "))); // trailing space
+    }
+
+    #[test]
+    fn auth_blank_header_never_matches_a_blank_list_entry() {
+        let auth = AuthMiddleware::new(&auth_config(true, vec!["secret-token", ""]), None);
+
+        assert!(!auth.validate(Some("")));
+        assert!(!auth.validate(Some("Bearer ")));
+        assert!(auth.validate(Some("Bearer secret-token")));
     }
 
     #[test]

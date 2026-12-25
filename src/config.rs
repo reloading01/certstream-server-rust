@@ -1216,10 +1216,9 @@ impl Config {
 
         let mut auth = yaml_config.auth.unwrap_or_default();
         env.set_flag(&mut auth.enabled, "CERTSTREAM_AUTH_ENABLED");
-        if let Some(v) = env.text("CERTSTREAM_AUTH_TOKENS") {
-            auth.tokens = v.split(',').map(|s| s.trim().to_string()).collect();
-        }
+        env.set_list(&mut auth.tokens, "CERTSTREAM_AUTH_TOKENS");
         env.set(&mut auth.header_name, "CERTSTREAM_AUTH_HEADER_NAME");
+        auth.tokens.retain(|token| !token.trim().is_empty());
 
         let mut hot_reload = yaml_config.hot_reload.unwrap_or_default();
         env.set_flag(&mut hot_reload.enabled, "CERTSTREAM_HOT_RELOAD_ENABLED");
@@ -1341,6 +1340,14 @@ impl Config {
                     message: format!("TLS key file not found: {}", key),
                 });
             }
+        }
+
+        if self.auth.enabled && self.auth.tokens.is_empty() {
+            errors.push(ConfigValidationError {
+                field: "auth.tokens".to_string(),
+                message: "Auth is enabled but no token is set, so every request would be refused"
+                    .to_string(),
+            });
         }
 
         if self.connection_limit.enabled && self.connection_limit.max_connections == 0 {
@@ -1558,6 +1565,24 @@ mod tests {
             seen(&load_with("env-blank", yaml, &blank)),
             r#"127.0.0.1 9090 77 Some("a.pem") true true ["10.0.0.1"] true Some(5) true ["from-yaml"]"#
         );
+    }
+
+    #[test]
+    fn blank_tokens_are_dropped_from_every_source() {
+        let yaml = "auth: {enabled: true, tokens: [s3cret, '', ' ']}\n";
+        assert_eq!(load_with("blank-yaml", yaml, &[]).auth.tokens, ["s3cret"]);
+        let env = [("CERTSTREAM_AUTH_TOKENS", "a, ,b,")];
+        assert_eq!(load_with("blank-env", yaml, &env).auth.tokens, ["a", "b"]);
+
+        for (yaml, tokens) in [
+            ("auth: {enabled: true}\n", ""),
+            ("auth: {enabled: true, tokens: ['']}\n", ""),
+            ("auth: {enabled: true, tokens: [s3cret]}\n", ","),
+        ] {
+            let config = load_with("no-token", yaml, &[("CERTSTREAM_AUTH_TOKENS", tokens)]);
+            let errors = config.validate().unwrap_err();
+            assert!(errors.iter().any(|e| e.field == "auth.tokens"), "{yaml}");
+        }
     }
 
     #[test]
