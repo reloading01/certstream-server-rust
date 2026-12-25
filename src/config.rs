@@ -1181,8 +1181,18 @@ impl Config {
         Self::load_from(EnvOverrides::from_process())
     }
 
+    /// Reads `yaml` with nothing in the environment.
+    #[cfg(test)]
+    pub fn from_yaml(yaml: &str) -> Self {
+        Self::resolve(serde_yaml::from_str(yaml).unwrap(), None, EnvOverrides::new([]))
+    }
+
     fn load_from(mut env: EnvOverrides) -> Self {
         let (yaml_config, config_path) = Self::load_yaml(&mut env);
+        Self::resolve(yaml_config, config_path, env)
+    }
+
+    fn resolve(yaml_config: YamlConfig, config_path: Option<String>, mut env: EnvOverrides) -> Self {
 
         let mut host = Ipv4Addr::UNSPECIFIED.into();
         if let Some(raw) = yaml_config.host {

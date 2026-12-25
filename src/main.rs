@@ -1448,8 +1448,13 @@ fn build_router(protocols: &config::ProtocolConfig, config: &Config, deps: Route
         info!("SSE protocol enabled");
     }
 
-    let protected_app = if config.auth.enabled {
+    if config.auth.enabled {
         info!("token authentication enabled");
+    }
+    // Both layers let requests through while disabled, so with hot reload on
+    // they are always installed and a reload can turn them on.
+    let hot_reload = config.hot_reload.enabled;
+    let protected_app = if config.auth.enabled || hot_reload {
         protected_app.layer(axum_middleware::from_fn_with_state(
             auth_middleware_state,
             auth_middleware,
@@ -1458,7 +1463,7 @@ fn build_router(protocols: &config::ProtocolConfig, config: &Config, deps: Route
         protected_app
     };
 
-    if config.connection_limit.enabled {
+    if config.connection_limit.enabled || hot_reload {
         let conn_limiter = connection_limiter.clone();
         let cl_cancel = shutdown_token.clone();
         tokio::spawn(async move {
@@ -1472,8 +1477,10 @@ fn build_router(protocols: &config::ProtocolConfig, config: &Config, deps: Route
         });
     }
 
-    let protected_app = if config.rate_limit.enabled {
+    if config.rate_limit.enabled {
         info!("rate limiting enabled (token bucket + sliding window)");
+    }
+    let protected_app = if config.rate_limit.enabled || hot_reload {
         let limiter = rate_limiter.clone();
         let rate_limit_cancel = shutdown_token.clone();
         tokio::spawn(async move {
@@ -1696,6 +1703,133 @@ mod tests {
             },
         );
         cancel
+    }
+
+    /// The configuration `yaml` describes, without the process environment.
+    fn router_for(
+        yaml: &str,
+        hot_reload: Option<Arc<HotReloadManager>>,
+    ) -> (Router, Arc<ConnectionLimiter>) {
+        let mut config = Config::from_yaml(yaml);
+        config.hot_reload.enabled = hot_reload.is_some();
+        assert!(config.validate().is_ok(), "{yaml}");
+        let (tx, _) = broadcast::channel(16);
+        let limiter =
+            ConnectionLimiter::new(config.connection_limit.clone(), hot_reload.clone());
+        let deps = RouterDeps {
+            filter_hub: filter::FilterHub::new(tx.clone()),
+            tx,
+            connection_limiter: limiter.clone(),
+            server_stats: Arc::new(ServerStats::new()),
+            cert_cache: Arc::new(CertificateCache::new(1)),
+            log_tracker: Arc::new(LogTracker::new()),
+            rate_limiter: RateLimiter::new(config.rate_limit.clone(), hot_reload.clone()),
+            hot_reload_manager: hot_reload,
+            prometheus_handle: PrometheusBuilder::new().build_recorder().handle(),
+            started_at: std::time::Instant::now(),
+            shutdown_token: CancellationToken::new(),
+            resume_buffer: None,
+        };
+        (build_router(&config.protocols.clone(), &config, deps), limiter)
+    }
+
+    async fn status(router: &Router, path: &str, headers: &[(&str, &str)]) -> u16 {
+        use tower::ServiceExt;
+
+        let mut request = axum::http::Request::builder().uri(path);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let mut request = request.body(axum::body::Body::empty()).unwrap();
+        let peer: SocketAddr = "10.0.0.1:4000".parse().unwrap();
+        request.extensions_mut().insert(axum::extract::ConnectInfo(peer));
+        router.clone().oneshot(request).await.unwrap().status().as_u16()
+    }
+
+    const ALL_ROUTES: &str = "protocols: {api: true, sse: true}\nstreams: {v2: true}\n";
+    const PROTECTED: [&str; 8] = [
+        "/",
+        "/full-stream",
+        "/domains-only",
+        "/v2",
+        "/sse",
+        "/api/stats",
+        "/api/logs",
+        "/api/cert/abc",
+    ];
+    const PUBLIC: [&str; 4] = ["/health", "/health/deep", "/metrics", "/example.json"];
+
+    #[tokio::test]
+    async fn auth_guards_every_data_route_and_no_probe() {
+        let yaml = format!("{ALL_ROUTES}auth: {{enabled: true, tokens: [s3cret]}}\n");
+        let (router, _) = router_for(&yaml, None);
+        for path in PROTECTED {
+            assert_eq!(status(&router, path, &[]).await, 401, "{path}");
+            for wrong in ["", "Bearer", "Bearer wrong"] {
+                let got = status(&router, path, &[("authorization", wrong)]).await;
+                assert_eq!(got, 401, "{path} with `{wrong}`");
+            }
+            let got = status(&router, path, &[("authorization", "Bearer s3cret")]).await;
+            assert_ne!(got, 401, "{path} with the token");
+        }
+        for path in PUBLIC {
+            assert_eq!(status(&router, path, &[]).await, 200, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_rate_limit_covers_every_data_route_and_no_probe() {
+        let yaml = format!(
+            "{ALL_ROUTES}rate_limit: {{enabled: true, max_tokens: 1, burst: 0, refill_rate: 0.01}}\n"
+        );
+        for path in PROTECTED {
+            let (router, _) = router_for(&yaml, None);
+            assert_ne!(status(&router, path, &[]).await, 429, "first request to {path}");
+            assert_eq!(status(&router, path, &[]).await, 429, "second request to {path}");
+            for path in PUBLIC {
+                assert_eq!(status(&router, path, &[]).await, 200, "{path}");
+            }
+        }
+    }
+
+    /// The limits have to count the client the proxy names, not the proxy.
+    #[tokio::test]
+    async fn the_connection_limit_applies_per_forwarded_client() {
+        let yaml = format!(
+            "{ALL_ROUTES}connection_limit: {{enabled: true, per_ip_limit: 1}}\ntrusted_proxies: [10.0.0.1]\n"
+        );
+        let (router, limiter) = router_for(&yaml, None);
+        let _held = limiter.acquire("203.0.113.1".parse().unwrap(), None).unwrap();
+        for (client, expected) in [("203.0.113.1", 429), ("203.0.113.2", 200)] {
+            let got = status(&router, "/sse", &[("x-forwarded-for", client)]).await;
+            assert_eq!(got, expected, "{client}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reload_can_turn_auth_and_the_rate_limit_on() {
+        let manager = HotReloadManager::new(HotReloadableConfig {
+            connection_limit: Default::default(),
+            rate_limit: Default::default(),
+            auth: Default::default(),
+        });
+        let (router, _) = router_for(ALL_ROUTES, Some(manager.clone()));
+        assert_eq!(status(&router, "/api/stats", &[]).await, 200);
+
+        let mut on = (*manager.get()).clone();
+        on.auth.enabled = true;
+        on.auth.tokens = vec!["s3cret".to_string()];
+        manager.update(on.clone());
+        assert_eq!(status(&router, "/api/stats", &[]).await, 401);
+        let token = [("authorization", "Bearer s3cret")];
+        assert_eq!(status(&router, "/api/stats", &token).await, 200);
+
+        on.rate_limit.enabled = true;
+        on.rate_limit.max_tokens = 1.0;
+        on.rate_limit.burst = 0.0;
+        manager.update(on);
+        assert_eq!(status(&router, "/api/stats", &token).await, 200);
+        assert_eq!(status(&router, "/api/stats", &token).await, 429);
     }
 
     /// A log's identity across refreshes is its key hash, not its URL: an
