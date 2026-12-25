@@ -15,7 +15,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use certstream_server_rust::api::{CertificateCache, LogTracker, ServerStats};
 use certstream_server_rust::config::{
-    CtLogConfig, CustomCtLog, NatsConfig, StateRecovery, StaticCtLog, StreamConfig,
+    CtLogConfig, CustomCtLog, NatsConfig, NatsOnFull, StateRecovery, StaticCtLog, StreamConfig,
 };
 use certstream_server_rust::ct::static_ct::{IssuerCache, run_static_ct_watcher};
 use certstream_server_rust::ct::watcher::run_watcher_with_cache;
@@ -23,8 +23,9 @@ use certstream_server_rust::ct::{CtLog, WatcherContext};
 use certstream_server_rust::dedup::DedupFilter;
 use certstream_server_rust::filter::FilterHub;
 use certstream_server_rust::models::PreSerializedMessage;
-use certstream_server_rust::nats::{self, NatsSink};
+use certstream_server_rust::nats::{self, NatsSink, Record};
 use certstream_server_rust::state::StateManager;
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -399,6 +400,127 @@ async fn until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
 }
 
 const SOON: Duration = Duration::from_secs(10);
+
+/// Logs and metrics of the code running on this thread's runtime.
+struct Observed {
+    log: Arc<Mutex<Vec<u8>>>,
+    metrics: PrometheusHandle,
+    _guards: (
+        tracing::subscriber::DefaultGuard,
+        metrics::LocalRecorderGuard<'static>,
+    ),
+}
+
+struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl Write for LogWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn observe() -> Observed {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::clone(&log);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_env_filter("certstream_server_rust::nats=info")
+        .with_writer(move || LogWriter(Arc::clone(&writer)))
+        .finish();
+    let recorder = Box::leak(Box::new(PrometheusBuilder::new().build_recorder()));
+    Observed {
+        log,
+        metrics: recorder.handle(),
+        _guards: (
+            tracing::subscriber::set_default(subscriber),
+            metrics::set_default_local_recorder(recorder),
+        ),
+    }
+}
+
+impl Observed {
+    fn lines(&self, level: &str) -> Vec<String> {
+        let text = String::from_utf8(self.log.lock().clone()).unwrap();
+        text.lines()
+            .filter(|l| l.contains(level))
+            .map(String::from)
+            .collect()
+    }
+
+    fn counter(&self, name: &str) -> u64 {
+        let text = self.metrics.render();
+        let value = text
+            .lines()
+            .find_map(|l| l.strip_prefix(name)?.trim().parse().ok());
+        value.unwrap_or(0)
+    }
+}
+
+const LOG: &str = "https://log.example";
+
+fn record(index: u64, payload: usize) -> Record {
+    Record {
+        log_url: Arc::from(LOG),
+        msg_id: format!("log:{index}"),
+        index,
+        subject: "certstream.custom.fake-log".into(),
+        payload: bytes::Bytes::from(vec![b'x'; payload]),
+    }
+}
+
+#[tokio::test]
+async fn a_record_dropped_from_a_full_queue_does_not_pin_the_position() {
+    let seen = observe();
+    let (broker, config) = Broker::start(1 << 20);
+    broker.hold.store(true, SeqCst);
+    let config = NatsConfig {
+        on_full: NatsOnFull::Drop,
+        queue_depth: 4,
+        publish_timeout_secs: 1,
+        ..config
+    };
+    let sink = nats::start(&config, CancellationToken::new())
+        .await
+        .unwrap();
+    sink.acks.resume_at(LOG, 0);
+    for i in 0..1_000 {
+        sink.publish(record(i, 100)).await;
+    }
+    until(SOON, || sink.acks.acked_index(LOG) == Some(1_000)).await;
+    assert_eq!(
+        (sink.acks.acked_index(LOG), sink.acks.pending()),
+        (Some(1_000), 0)
+    );
+    assert_eq!(seen.counter("certstream_nats_dropped_total"), 1_000);
+    let errors = seen.lines("ERROR");
+    assert!(!errors.is_empty() && errors.len() < 5, "{errors:?}");
+}
+
+/// Nothing took these records, so a restart has to read them again.
+#[tokio::test]
+async fn a_record_refused_by_a_stopped_publisher_stays_unsettled() {
+    for on_full in [NatsOnFull::Block, NatsOnFull::Drop] {
+        let (_broker, config) = Broker::start(1 << 20);
+        let cancel = CancellationToken::new();
+        let config = NatsConfig { on_full, ..config };
+        let sink = nats::start(&config, cancel.clone()).await.unwrap();
+        sink.acks.resume_at(LOG, 0);
+        cancel.cancel();
+        let mut index = 0;
+        while sink.publish(record(index, 100)).await {
+            index += 1;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(
+            sink.acks.acked_index(LOG) <= Some(index),
+            "the refused record was settled"
+        );
+    }
+}
 
 #[tokio::test]
 async fn a_watcher_stopped_while_publishing_leaves_no_hole() {

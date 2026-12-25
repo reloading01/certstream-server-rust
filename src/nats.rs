@@ -37,7 +37,7 @@ use std::time::Duration;
 
 use async_nats::jetstream::{self, stream::DiscardPolicy};
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -167,12 +167,58 @@ impl AckTracker {
     }
 }
 
+/// Least time between two log lines about lost records.
+const LOSS_LOG_EVERY: Duration = Duration::from_secs(10);
+
+/// Records the output gave up on, counted and logged in one place.
+struct Losses {
+    acks: Arc<AckTracker>,
+    /// Losses not in the log yet, with the id and reason of the last one.
+    unreported: Mutex<(u64, String, String)>,
+    wake: Notify,
+}
+
+impl Losses {
+    /// The index has to settle too, or it pins the saved position at a record
+    /// that is never going to be stored.
+    fn give_up(&self, record: &Record, reason: String) {
+        self.acks.record_skipped(&record.log_url, record.index);
+        metrics::counter!("certstream_nats_dropped_total").increment(1);
+        let mut unreported = self.unreported.lock();
+        *unreported = (unreported.0 + 1, record.msg_id.clone(), reason);
+        self.wake.notify_one();
+    }
+
+    async fn report(&self, cancel: CancellationToken) {
+        while !cancel.is_cancelled() {
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = self.wake.notified() => {}
+            }
+            let (lost, last_msg_id, reason) = std::mem::take(&mut *self.unreported.lock());
+            if lost > 0 {
+                error!(
+                    lost,
+                    last_msg_id,
+                    reason,
+                    "records lost to the NATS output; they are not in the stream and will not be sent again"
+                );
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = tokio::time::sleep(LOSS_LOG_EVERY) => {}
+            }
+        }
+    }
+}
+
 /// Handle the watchers hold. Cheap to clone; the work happens in the
 /// publisher task.
 #[derive(Clone)]
 pub struct NatsSink {
     tx: mpsc::Sender<Record>,
     on_full: NatsOnFull,
+    losses: Arc<Losses>,
     pub acks: Arc<AckTracker>,
 }
 
@@ -189,10 +235,13 @@ impl NatsSink {
             NatsOnFull::Block => self.tx.send(record).await.is_ok(),
             NatsOnFull::Drop => match self.tx.try_send(record) {
                 Ok(()) => true,
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    metrics::counter!("certstream_nats_dropped_total").increment(1);
+                Err(mpsc::error::TrySendError::Full(record)) => {
+                    self.losses
+                        .give_up(&record, "publish queue full".to_string());
                     false
                 }
+                // Not settled: nothing took the record, so a restart has to
+                // read it again.
                 Err(mpsc::error::TrySendError::Closed(_)) => false,
             },
         }
@@ -214,9 +263,8 @@ pub async fn start(
         name: config.stream.clone(),
         subjects: vec![format!("{}.>", config.subject_prefix)],
         max_bytes: config.max_bytes,
-        // The whole point of the durable path: a full stream must refuse the
-        // write so the publisher finds out, not quietly delete the oldest
-        // records a stopped consumer had not read yet.
+        // A full stream has to refuse the write so the publisher finds out, not
+        // delete records a stopped consumer had not read yet.
         discard: DiscardPolicy::New,
         duplicate_window: Duration::from_secs(config.duplicate_window_secs),
         ..Default::default()
@@ -233,12 +281,28 @@ pub async fn start(
     );
 
     let (tx, rx) = mpsc::channel(config.queue_depth);
+    // Zero is a real answer here, so it has to show before the first loss.
+    metrics::counter!("certstream_nats_dropped_total").increment(0);
     let acks = Arc::new(AckTracker::default());
-    spawn_publisher(context, rx, Arc::clone(&acks), config.clone(), cancel);
+    let losses = Arc::new(Losses {
+        acks: Arc::clone(&acks),
+        unreported: Mutex::default(),
+        wake: Notify::new(),
+    });
+    let (reporter, stop) = (Arc::clone(&losses), cancel.clone());
+    tokio::spawn(async move { reporter.report(stop).await });
+    spawn_publisher(
+        context,
+        rx,
+        Arc::clone(&losses),
+        config.clone(),
+        cancel,
+    );
 
     Ok(NatsSink {
         tx,
         on_full: config.on_full,
+        losses,
         acks,
     })
 }
@@ -246,7 +310,7 @@ pub async fn start(
 fn spawn_publisher(
     context: jetstream::Context,
     mut rx: mpsc::Receiver<Record>,
-    acks: Arc<AckTracker>,
+    losses: Arc<Losses>,
     config: NatsConfig,
     cancel: CancellationToken,
 ) {
@@ -265,7 +329,7 @@ fn spawn_publisher(
             loop {
                 match store(&context, &record, timeout).await {
                     Ok(()) => {
-                        acks.record_ack(&record.log_url, record.index);
+                        losses.acks.record_ack(&record.log_url, record.index);
                         metrics::counter!("certstream_nats_published_total").increment(1);
                         break;
                     }
@@ -275,12 +339,7 @@ fn spawn_publisher(
                             break;
                         }
                         if config.on_full == NatsOnFull::Drop {
-                            warn!(msg_id = %record.msg_id, reason, "record dropped");
-                            metrics::counter!("certstream_nats_dropped_total").increment(1);
-                            // The index still has to settle, or it pins the
-                            // saved position at a record this mode chose not
-                            // to keep.
-                            acks.record_skipped(&record.log_url, record.index);
+                            losses.give_up(&record, reason);
                             break;
                         }
 
@@ -306,7 +365,7 @@ fn spawn_publisher(
                 }
             }
         }
-        info!(pending = acks.pending(), "NATS publisher stopped");
+        info!(pending = losses.acks.pending(), "NATS publisher stopped");
     });
 }
 
