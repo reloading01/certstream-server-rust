@@ -5,6 +5,8 @@
 # Monitoring (Prometheus + Grafana) is optional via the "monitoring" profile.
 # Grafana: http://localhost:3000 (admin / certstream)
 # Prometheus: http://localhost:9090
+# Both listen on this machine only: Prometheus has no login and the Grafana
+# password above is public.
 
 services:
   certstream-server-rust:
@@ -35,7 +37,7 @@ services:
     image: prom/prometheus:latest
     profiles: [monitoring]
     ports:
-      - "${PROMETHEUS_PORT:-9090}:9090"
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus_data:/prometheus
@@ -49,7 +51,7 @@ services:
     image: grafana/grafana:latest
     profiles: [monitoring]
     ports:
-      - "${GRAFANA_PORT:-3000}:3000"
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
     environment:
       - GF_SECURITY_ADMIN_USER=${GRAFANA_USER:-admin}
       - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-certstream}
