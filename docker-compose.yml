@@ -14,23 +14,22 @@ services:
     ports:
       - "${PORT:-8080}:${PORT:-8080}"
     environment:
-      - CERTSTREAM_HOST=${HOST:-0.0.0.0}
-      - CERTSTREAM_PORT=${PORT:-8080}
-      - CERTSTREAM_LOG_LEVEL=${LOG_LEVEL:-info}
-      - CERTSTREAM_BUFFER_SIZE=${BUFFER_SIZE:-1000}
-      - CERTSTREAM_SSE_ENABLED=${SSE_ENABLED:-true}
+      # Blank when the variable is not set, which leaves config.yaml in charge.
+      # A port set there has to be given as PORT too, for the mapping above, and
+      # host has to stay 0.0.0.0 to be reachable from outside the container.
+      - CERTSTREAM_PORT=${PORT:-}
+      - CERTSTREAM_LOG_LEVEL=${LOG_LEVEL:-}
+      - CERTSTREAM_BUFFER_SIZE=${BUFFER_SIZE:-}
+      - CERTSTREAM_SSE_ENABLED=${SSE_ENABLED:-}
+      - CERTSTREAM_CT_LOG_STATE_FILE=/var/lib/certstream/state.json
     volumes:
-      # Optional: cp config.example.yaml config.yaml before the first start.
+      # Optional: cp config.example.yaml config.yaml before the first start. The
+      # server runs as uid 65534 and has to be able to read it.
       # Without the file Docker creates an empty directory of that name, which
       # the server skips with a warning; remove it before adding the file.
       - ./config.yaml:/etc/certstream/config.yaml:ro
+      - certstream_state:/var/lib/certstream
     restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:8080/health/deep"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
 
   # Optional: Prometheus metrics collection
   prometheus:
@@ -66,5 +65,6 @@ services:
     restart: unless-stopped
 
 volumes:
+  certstream_state:
   prometheus_data:
   grafana_data:
