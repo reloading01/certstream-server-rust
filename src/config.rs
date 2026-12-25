@@ -1,38 +1,101 @@
 use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::ErrorKind;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
+use std::str::FromStr;
 
-/// `env_override!(target, "ENV_NAME")` reads the named env var, parses it,
-/// and assigns on success — leaving `target` untouched on missing var or
-/// parse failure. Replaces ~3 lines of boilerplate per field with one line
-/// while preserving the exact "ignore garbage env values" semantics of the
-/// hand-rolled code.
-macro_rules! env_override {
-    ($field:expr, $env:literal) => {
-        if let Ok(v) = std::env::var($env)
-            && let Ok(parsed) = v.parse()
-        {
-            $field = parsed;
+/// Applies `CERTSTREAM_*` variables over the YAML values and collects what was
+/// wrong with either. A blank variable counts as unset: an undefined `${VAR}`
+/// in a compose file reaches the server as an empty string.
+struct EnvOverrides {
+    vars: BTreeMap<String, String>,
+    read: BTreeSet<&'static str>,
+    errors: Vec<ConfigValidationError>,
+    warnings: Vec<ConfigValidationError>,
+}
+
+impl EnvOverrides {
+    fn from_process() -> Self {
+        Self::new(env::vars_os().map(|(name, value)| {
+            (
+                name.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            )
+        }))
+    }
+
+    fn new(vars: impl IntoIterator<Item = (String, String)>) -> Self {
+        Self {
+            vars: vars
+                .into_iter()
+                .filter(|(name, value)| {
+                    name.starts_with("CERTSTREAM_") && !value.trim().is_empty()
+                })
+                .map(|(name, value)| (name, value.trim().to_string()))
+                .collect(),
+            read: BTreeSet::new(),
+            errors: Vec::new(),
+            warnings: Vec::new(),
         }
-    };
-    ($field:expr, $env:literal, str) => {
-        if let Ok(v) = std::env::var($env) {
-            $field = v;
+    }
+
+    fn text(&mut self, name: &'static str) -> Option<String> {
+        self.read.insert(name);
+        self.vars.get(name).cloned()
+    }
+
+    fn set_with<T>(
+        &mut self,
+        field: &mut T,
+        name: &'static str,
+        parse: impl FnOnce(&str) -> Option<T>,
+    ) {
+        let Some(raw) = self.text(name) else { return };
+        match parse(&raw) {
+            Some(value) => *field = value,
+            None => self.errors.push(ConfigValidationError {
+                field: name.to_string(),
+                message: format!("`{raw}` is not a valid value"),
+            }),
         }
-    };
-    ($field:expr, $env:literal, some_str) => {
-        if let Ok(v) = std::env::var($env) {
-            $field = Some(v);
-        }
-    };
-    ($field:expr, $env:literal, ok_opt) => {
-        if let Ok(v) = std::env::var($env) {
-            $field = v.parse().ok();
-        }
-    };
+    }
+
+    fn set<T: FromStr>(&mut self, field: &mut T, name: &'static str) {
+        self.set_with(field, name, |v| v.parse().ok());
+    }
+
+    fn set_some<T: FromStr>(&mut self, field: &mut Option<T>, name: &'static str) {
+        self.set_with(field, name, |v| v.parse().ok().map(Some));
+    }
+
+    fn set_flag(&mut self, field: &mut bool, name: &'static str) {
+        self.set_with(field, name, |v| match v.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Some(true),
+            "false" | "0" | "no" | "off" => Some(false),
+            _ => None,
+        });
+    }
+
+    fn set_list(&mut self, field: &mut Vec<String>, name: &'static str) {
+        self.set_with(field, name, |v| Some(parse_operator_list(v)));
+    }
+
+    fn warn(&mut self, field: &str, message: &str) {
+        self.warnings.push(ConfigValidationError {
+            field: field.to_string(),
+            message: message.to_string(),
+        });
+    }
+}
+
+fn parse_host(raw: &str) -> Option<IpAddr> {
+    if raw.eq_ignore_ascii_case("localhost") {
+        return Some(Ipv4Addr::LOCALHOST.into());
+    }
+    raw.parse().ok()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -500,11 +563,11 @@ fn parse_operator_list(raw: &str) -> Vec<String> {
 }
 
 /// Parse `"trustasia=10,digicert=40"` into operator floors in milliseconds.
-/// An entry without a positive number is dropped.
-fn parse_operator_rate_limits(raw: &str) -> std::collections::HashMap<String, u64> {
+/// `None` when an entry has no positive number.
+fn parse_operator_rate_limits(raw: &str) -> Option<std::collections::HashMap<String, u64>> {
     parse_operator_list(raw)
         .iter()
-        .filter_map(|pair| {
+        .map(|pair| {
             let (name, ms) = pair.split_once('=')?;
             let ms: u64 = ms.trim().parse().ok().filter(|ms| *ms > 0)?;
             Some((name.trim().to_string(), ms))
@@ -950,152 +1013,142 @@ pub struct ConfigValidationError {
 
 impl Config {
     pub fn load() -> Self {
-        let mut errors = Vec::new();
-        let mut warnings = Vec::new();
-        let (yaml_config, config_path) = Self::load_yaml(&mut errors, &mut warnings);
+        Self::load_from(EnvOverrides::from_process())
+    }
 
-        let host = env::var("CERTSTREAM_HOST")
-            .ok()
-            .or(yaml_config.host)
-            .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| "0.0.0.0".parse().unwrap());
+    fn load_from(mut env: EnvOverrides) -> Self {
+        let (yaml_config, config_path) = Self::load_yaml(&mut env);
 
-        let port = env::var("CERTSTREAM_PORT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .or(yaml_config.port)
-            .unwrap_or(8080);
+        let mut host = Ipv4Addr::UNSPECIFIED.into();
+        if let Some(raw) = yaml_config.host {
+            match parse_host(&raw) {
+                Some(parsed) => host = parsed,
+                None => env.errors.push(ConfigValidationError {
+                    field: "host".to_string(),
+                    message: format!("`{raw}` is not an IP address"),
+                }),
+            }
+        }
+        env.set_with(&mut host, "CERTSTREAM_HOST", parse_host);
 
-        let log_level = env::var("CERTSTREAM_LOG_LEVEL")
-            .ok()
-            .or(yaml_config.log_level)
-            .unwrap_or_else(|| "info".to_string());
+        let yaml_port = yaml_config.port.unwrap_or(8080);
+        let mut port = yaml_port;
+        env.set_with(&mut port, "CERTSTREAM_PORT", |v| {
+            // Kubernetes sets this form itself for a Service named `certstream`.
+            if v.starts_with("tcp://") {
+                return Some(yaml_port);
+            }
+            v.parse().ok()
+        });
 
-        let buffer_size = env::var("CERTSTREAM_BUFFER_SIZE")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .or(yaml_config.buffer_size)
-            .unwrap_or(1000);
+        let mut log_level = yaml_config.log_level.unwrap_or_else(|| "info".to_string());
+        env.set(&mut log_level, "CERTSTREAM_LOG_LEVEL");
 
-        let resume_seconds = env::var("CERTSTREAM_RESUME_SECONDS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .or(yaml_config.resume_seconds)
-            .unwrap_or(0);
+        let mut buffer_size = yaml_config.buffer_size.unwrap_or(1000);
+        env.set(&mut buffer_size, "CERTSTREAM_BUFFER_SIZE");
+
+        let mut resume_seconds = yaml_config.resume_seconds.unwrap_or(0);
+        env.set(&mut resume_seconds, "CERTSTREAM_RESUME_SECONDS");
 
         // CT log sources are provided by the code-owned signed-catalog registry.
 
-        let tls_cert = env::var("CERTSTREAM_TLS_CERT").ok().or(yaml_config.tls_cert);
-        let tls_key = env::var("CERTSTREAM_TLS_KEY").ok().or(yaml_config.tls_key);
+        let mut tls_cert = yaml_config.tls_cert;
+        env.set_some(&mut tls_cert, "CERTSTREAM_TLS_CERT");
+        let mut tls_key = yaml_config.tls_key;
+        env.set_some(&mut tls_key, "CERTSTREAM_TLS_KEY");
 
         let mut protocols = yaml_config.protocols.unwrap_or_default();
-        env_override!(protocols.websocket, "CERTSTREAM_WS_ENABLED");
-        env_override!(protocols.sse, "CERTSTREAM_SSE_ENABLED");
-        env_override!(protocols.metrics, "CERTSTREAM_METRICS_ENABLED");
-        env_override!(protocols.health, "CERTSTREAM_HEALTH_ENABLED");
-        env_override!(protocols.example_json, "CERTSTREAM_EXAMPLE_JSON_ENABLED");
-        env_override!(protocols.api, "CERTSTREAM_API_ENABLED");
+        env.set_flag(&mut protocols.websocket, "CERTSTREAM_WS_ENABLED");
+        env.set_flag(&mut protocols.sse, "CERTSTREAM_SSE_ENABLED");
+        env.set_flag(&mut protocols.metrics, "CERTSTREAM_METRICS_ENABLED");
+        env.set_flag(&mut protocols.health, "CERTSTREAM_HEALTH_ENABLED");
+        env.set_flag(&mut protocols.example_json, "CERTSTREAM_EXAMPLE_JSON_ENABLED");
+        env.set_flag(&mut protocols.api, "CERTSTREAM_API_ENABLED");
 
         let mut ct_log = yaml_config.ct_log.unwrap_or_default();
-        env_override!(ct_log.retry_max_attempts, "CERTSTREAM_CT_LOG_RETRY_MAX_ATTEMPTS");
-        env_override!(ct_log.retry_initial_delay_ms, "CERTSTREAM_CT_LOG_RETRY_INITIAL_DELAY_MS");
-        env_override!(ct_log.retry_max_delay_ms, "CERTSTREAM_CT_LOG_RETRY_MAX_DELAY_MS");
-        env_override!(ct_log.request_timeout_secs, "CERTSTREAM_CT_LOG_REQUEST_TIMEOUT_SECS");
-        env_override!(ct_log.unhealthy_threshold, "CERTSTREAM_CT_LOG_UNHEALTHY_THRESHOLD");
-        env_override!(ct_log.healthy_threshold, "CERTSTREAM_CT_LOG_HEALTHY_THRESHOLD");
-        env_override!(ct_log.health_check_interval_secs, "CERTSTREAM_CT_LOG_HEALTH_CHECK_INTERVAL_SECS");
-        env_override!(ct_log.state_file, "CERTSTREAM_CT_LOG_STATE_FILE", some_str);
-        env_override!(ct_log.state_recovery, "CERTSTREAM_CT_LOG_STATE_RECOVERY");
-        env_override!(
-            ct_log.log_refresh_interval_secs,
-            "CERTSTREAM_CT_LOG_REFRESH_INTERVAL_SECS"
+        env.set(&mut ct_log.retry_max_attempts, "CERTSTREAM_CT_LOG_RETRY_MAX_ATTEMPTS");
+        env.set(&mut ct_log.retry_initial_delay_ms, "CERTSTREAM_CT_LOG_RETRY_INITIAL_DELAY_MS");
+        env.set(&mut ct_log.retry_max_delay_ms, "CERTSTREAM_CT_LOG_RETRY_MAX_DELAY_MS");
+        env.set(&mut ct_log.request_timeout_secs, "CERTSTREAM_CT_LOG_REQUEST_TIMEOUT_SECS");
+        env.set(&mut ct_log.unhealthy_threshold, "CERTSTREAM_CT_LOG_UNHEALTHY_THRESHOLD");
+        env.set(&mut ct_log.healthy_threshold, "CERTSTREAM_CT_LOG_HEALTHY_THRESHOLD");
+        env.set(
+            &mut ct_log.health_check_interval_secs,
+            "CERTSTREAM_CT_LOG_HEALTH_CHECK_INTERVAL_SECS",
         );
-        env_override!(ct_log.removed_log_policy, "CERTSTREAM_CT_LOG_REMOVED_POLICY");
-        env_override!(
-            ct_log.merkle_verification,
-            "CERTSTREAM_STATIC_CT_MERKLE_VERIFICATION"
+        env.set_some(&mut ct_log.state_file, "CERTSTREAM_CT_LOG_STATE_FILE");
+        env.set(&mut ct_log.state_recovery, "CERTSTREAM_CT_LOG_STATE_RECOVERY");
+        env.set(&mut ct_log.log_refresh_interval_secs, "CERTSTREAM_CT_LOG_REFRESH_INTERVAL_SECS");
+        env.set(&mut ct_log.removed_log_policy, "CERTSTREAM_CT_LOG_REMOVED_POLICY");
+        env.set(&mut ct_log.merkle_verification, "CERTSTREAM_STATIC_CT_MERKLE_VERIFICATION");
+        env.set(&mut ct_log.names_tiles, "CERTSTREAM_STATIC_CT_NAMES_TILES");
+        env.set(&mut ct_log.batch_size, "CERTSTREAM_CT_LOG_BATCH_SIZE");
+        env.set(&mut ct_log.poll_interval_ms, "CERTSTREAM_CT_LOG_POLL_INTERVAL_MS");
+        env.set(&mut ct_log.fetch_concurrency, "CERTSTREAM_CT_LOG_FETCH_CONCURRENCY");
+        env.set(&mut ct_log.partial_tile_wait_secs, "CERTSTREAM_CT_LOG_PARTIAL_TILE_WAIT_SECS");
+        env.set(&mut ct_log.max_catchup_lag_entries, "CERTSTREAM_CT_LOG_MAX_CATCHUP_LAG_ENTRIES");
+        env.set(&mut ct_log.max_catchup_lag_secs, "CERTSTREAM_CT_LOG_MAX_CATCHUP_LAG_SECS");
+        env.set(&mut ct_log.start_overlap_leaves, "CERTSTREAM_CT_LOG_START_OVERLAP_LEAVES");
+        env.set_flag(&mut ct_log.rfc6962_enabled, "CERTSTREAM_RFC6962_ENABLED");
+        env.set_flag(&mut ct_log.static_ct_enabled, "CERTSTREAM_STATIC_CT_ENABLED");
+        env.set(&mut ct_log.checkpoint_signature_mode, "CERTSTREAM_STATIC_CT_CHECKPOINT_SIGNATURE");
+        env.set_some(&mut ct_log.user_agent, "CERTSTREAM_USER_AGENT");
+        env.set_list(&mut ct_log.force_http1_operators, "CERTSTREAM_CT_LOG_FORCE_HTTP1_OPERATORS");
+        env.set_with(
+            &mut ct_log.operator_rate_limits,
+            "CERTSTREAM_CT_LOG_OPERATOR_RATE_LIMITS",
+            parse_operator_rate_limits,
         );
-        env_override!(ct_log.names_tiles, "CERTSTREAM_STATIC_CT_NAMES_TILES");
-        env_override!(ct_log.batch_size, "CERTSTREAM_CT_LOG_BATCH_SIZE");
-        env_override!(ct_log.poll_interval_ms, "CERTSTREAM_CT_LOG_POLL_INTERVAL_MS");
-        env_override!(ct_log.fetch_concurrency, "CERTSTREAM_CT_LOG_FETCH_CONCURRENCY");
-        env_override!(
-            ct_log.partial_tile_wait_secs,
-            "CERTSTREAM_CT_LOG_PARTIAL_TILE_WAIT_SECS"
-        );
-        env_override!(
-            ct_log.max_catchup_lag_entries,
-            "CERTSTREAM_CT_LOG_MAX_CATCHUP_LAG_ENTRIES"
-        );
-        env_override!(
-            ct_log.max_catchup_lag_secs,
-            "CERTSTREAM_CT_LOG_MAX_CATCHUP_LAG_SECS"
-        );
-        env_override!(ct_log.start_overlap_leaves, "CERTSTREAM_CT_LOG_START_OVERLAP_LEAVES");
-        env_override!(ct_log.rfc6962_enabled, "CERTSTREAM_RFC6962_ENABLED");
-        env_override!(ct_log.static_ct_enabled, "CERTSTREAM_STATIC_CT_ENABLED");
-        env_override!(
-            ct_log.checkpoint_signature_mode,
-            "CERTSTREAM_STATIC_CT_CHECKPOINT_SIGNATURE"
-        );
-        env_override!(ct_log.user_agent, "CERTSTREAM_USER_AGENT", some_str);
-        if let Ok(v) = env::var("CERTSTREAM_CT_LOG_FORCE_HTTP1_OPERATORS") {
-            ct_log.force_http1_operators = parse_operator_list(&v);
-        }
-        if let Ok(v) = env::var("CERTSTREAM_CT_LOG_OPERATOR_RATE_LIMITS") {
-            ct_log.operator_rate_limits = parse_operator_rate_limits(&v);
-        }
-        if let Ok(v) = env::var("CERTSTREAM_CT_LOG_EXCLUDED_OPERATORS") {
-            ct_log.excluded_operators = parse_operator_list(&v);
-        }
-        if let Ok(v) = env::var("CERTSTREAM_CT_LOG_EXCLUDED_LOGS") {
-            ct_log.excluded_logs = parse_operator_list(&v);
-        }
+        env.set_list(&mut ct_log.excluded_operators, "CERTSTREAM_CT_LOG_EXCLUDED_OPERATORS");
+        env.set_list(&mut ct_log.excluded_logs, "CERTSTREAM_CT_LOG_EXCLUDED_LOGS");
 
         let mut connection_limit = yaml_config.connection_limit.unwrap_or_default();
-        env_override!(connection_limit.enabled, "CERTSTREAM_CONNECTION_LIMIT_ENABLED");
-        env_override!(connection_limit.max_connections, "CERTSTREAM_CONNECTION_LIMIT_MAX_CONNECTIONS");
-        env_override!(connection_limit.per_ip_limit, "CERTSTREAM_CONNECTION_LIMIT_PER_IP_LIMIT", ok_opt);
+        env.set_flag(&mut connection_limit.enabled, "CERTSTREAM_CONNECTION_LIMIT_ENABLED");
+        env.set(
+            &mut connection_limit.max_connections,
+            "CERTSTREAM_CONNECTION_LIMIT_MAX_CONNECTIONS",
+        );
+        env.set_some(
+            &mut connection_limit.per_ip_limit,
+            "CERTSTREAM_CONNECTION_LIMIT_PER_IP_LIMIT",
+        );
 
         let mut trusted_proxies = yaml_config.trusted_proxies;
-        if let Ok(v) = env::var("CERTSTREAM_TRUSTED_PROXIES") {
-            trusted_proxies = parse_operator_list(&v);
-        }
+        env.set_list(&mut trusted_proxies, "CERTSTREAM_TRUSTED_PROXIES");
 
         let mut rate_limit = yaml_config.rate_limit.unwrap_or_default();
-        env_override!(rate_limit.enabled, "CERTSTREAM_RATE_LIMIT_ENABLED");
+        env.set_flag(&mut rate_limit.enabled, "CERTSTREAM_RATE_LIMIT_ENABLED");
 
         let api = yaml_config.api.unwrap_or_default();
 
         let mut auth = yaml_config.auth.unwrap_or_default();
-        env_override!(auth.enabled, "CERTSTREAM_AUTH_ENABLED");
-        if let Ok(v) = env::var("CERTSTREAM_AUTH_TOKENS") {
-            // Comma-split; macro doesn't cover this shape.
+        env.set_flag(&mut auth.enabled, "CERTSTREAM_AUTH_ENABLED");
+        if let Some(v) = env.text("CERTSTREAM_AUTH_TOKENS") {
             auth.tokens = v.split(',').map(|s| s.trim().to_string()).collect();
         }
-        env_override!(auth.header_name, "CERTSTREAM_AUTH_HEADER_NAME", str);
+        env.set(&mut auth.header_name, "CERTSTREAM_AUTH_HEADER_NAME");
 
         let mut hot_reload = yaml_config.hot_reload.unwrap_or_default();
-        env_override!(hot_reload.enabled, "CERTSTREAM_HOT_RELOAD_ENABLED");
-        env_override!(hot_reload.watch_path, "CERTSTREAM_HOT_RELOAD_WATCH_PATH", some_str);
+        env.set_flag(&mut hot_reload.enabled, "CERTSTREAM_HOT_RELOAD_ENABLED");
+        env.set_some(&mut hot_reload.watch_path, "CERTSTREAM_HOT_RELOAD_WATCH_PATH");
 
         let mut dedup = yaml_config.dedup.unwrap_or_default();
-        env_override!(dedup.capacity, "CERTSTREAM_DEDUP_CAPACITY");
-        env_override!(dedup.ttl_secs, "CERTSTREAM_DEDUP_TTL_SECS");
+        env.set(&mut dedup.capacity, "CERTSTREAM_DEDUP_CAPACITY");
+        env.set(&mut dedup.ttl_secs, "CERTSTREAM_DEDUP_TTL_SECS");
 
         let mut streams = yaml_config.streams.unwrap_or_default();
-        env_override!(streams.full, "CERTSTREAM_STREAM_FULL_ENABLED");
-        env_override!(streams.lite, "CERTSTREAM_STREAM_LITE_ENABLED");
-        env_override!(streams.domains_only, "CERTSTREAM_STREAM_DOMAINS_ONLY_ENABLED");
-        env_override!(streams.v2, "CERTSTREAM_STREAM_V2_ENABLED");
+        env.set_flag(&mut streams.full, "CERTSTREAM_STREAM_FULL_ENABLED");
+        env.set_flag(&mut streams.lite, "CERTSTREAM_STREAM_LITE_ENABLED");
+        env.set_flag(&mut streams.domains_only, "CERTSTREAM_STREAM_DOMAINS_ONLY_ENABLED");
+        env.set_flag(&mut streams.v2, "CERTSTREAM_STREAM_V2_ENABLED");
 
         let mut nats = yaml_config.nats.unwrap_or_default();
-        env_override!(nats.enabled, "CERTSTREAM_NATS_ENABLED");
-        env_override!(nats.url, "CERTSTREAM_NATS_URL", str);
-        env_override!(nats.stream, "CERTSTREAM_NATS_STREAM", str);
-        env_override!(nats.subject_prefix, "CERTSTREAM_NATS_SUBJECT_PREFIX", str);
-        env_override!(nats.max_bytes, "CERTSTREAM_NATS_MAX_BYTES");
-        env_override!(nats.on_full, "CERTSTREAM_NATS_ON_FULL");
+        env.set_flag(&mut nats.enabled, "CERTSTREAM_NATS_ENABLED");
+        env.set(&mut nats.url, "CERTSTREAM_NATS_URL");
+        env.set(&mut nats.stream, "CERTSTREAM_NATS_STREAM");
+        env.set(&mut nats.subject_prefix, "CERTSTREAM_NATS_SUBJECT_PREFIX");
+        env.set(&mut nats.max_bytes, "CERTSTREAM_NATS_MAX_BYTES");
+        env.set(&mut nats.on_full, "CERTSTREAM_NATS_ON_FULL");
 
         Self {
             host,
@@ -1119,8 +1172,8 @@ impl Config {
             streams,
             dedup,
             config_path,
-            load_errors: errors,
-            load_warnings: warnings,
+            load_errors: env.errors,
+            load_warnings: env.warnings,
         }
     }
 
@@ -1275,13 +1328,8 @@ impl Config {
     /// Reads the file named by `CERTSTREAM_CONFIG`, or else the first default
     /// path that exists. A file that is there but unusable is an error: the
     /// defaults have no auth and no limits.
-    fn load_yaml(
-        errors: &mut Vec<ConfigValidationError>,
-        warnings: &mut Vec<ConfigValidationError>,
-    ) -> (YamlConfig, Option<String>) {
-        let explicit = env::var("CERTSTREAM_CONFIG")
-            .ok()
-            .filter(|path| !path.trim().is_empty());
+    fn load_yaml(env: &mut EnvOverrides) -> (YamlConfig, Option<String>) {
+        let explicit = env.text("CERTSTREAM_CONFIG");
         let candidates = match &explicit {
             Some(path) => vec![path.as_str()],
             None => vec!["config.yaml", "config.yml", "/etc/certstream/config.yaml"],
@@ -1293,12 +1341,11 @@ impl Config {
                 Err(e) if explicit.is_none() => match e.kind() {
                     ErrorKind::NotFound | ErrorKind::NotADirectory => continue,
                     ErrorKind::IsADirectory => {
-                        warnings.push(ConfigValidationError {
-                            field: path.to_string(),
-                            message: "is a directory, skipped. Docker creates one when the \
-                                      file named in a bind mount does not exist"
-                                .to_string(),
-                        });
+                        env.warn(
+                            path,
+                            "is a directory, skipped. Docker creates one when the file \
+                             named in a bind mount does not exist",
+                        );
                         continue;
                     }
                     _ => Err(e.to_string()),
@@ -1306,7 +1353,7 @@ impl Config {
                 Err(e) => Err(e.to_string()),
             };
             let config = parsed.unwrap_or_else(|message| {
-                errors.push(ConfigValidationError {
+                env.errors.push(ConfigValidationError {
                     field: path.to_string(),
                     message,
                 });
@@ -1353,6 +1400,64 @@ mod tests {
             load_errors: Vec::new(),
             load_warnings: Vec::new(),
         }
+    }
+
+    /// Loads `yaml` as the config file with only `vars` in the environment.
+    fn load_with(name: &str, yaml: &str, vars: &[(&str, &str)]) -> Config {
+        let path = env::temp_dir().join(format!("certstream-{name}-{}.yaml", std::process::id()));
+        fs::write(&path, yaml).unwrap();
+        let file = ("CERTSTREAM_CONFIG", path.to_str().unwrap());
+        let config = Config::load_from(EnvOverrides::new(
+            vars.iter()
+                .chain([&file])
+                .map(|(name, value)| (name.to_string(), value.to_string())),
+        ));
+        fs::remove_file(&path).unwrap();
+        config
+    }
+
+    #[test]
+    fn environment_wins_over_yaml_and_blank_leaves_it_alone() {
+        let yaml = "host: 127.0.0.1\nport: 9090\nbuffer_size: 77\ntls_cert: a.pem\n\
+                    protocols: {metrics: true, sse: true}\ntrusted_proxies: [10.0.0.1]\n\
+                    connection_limit: {enabled: true, per_ip_limit: 5}\n\
+                    auth: {enabled: true, tokens: [from-yaml]}\n";
+        let vars = [
+            ("CERTSTREAM_HOST", "127.0.0.2"),
+            ("CERTSTREAM_PORT", "9091"),
+            ("CERTSTREAM_BUFFER_SIZE", "78"),
+            ("CERTSTREAM_TLS_CERT", "b.pem"),
+            ("CERTSTREAM_METRICS_ENABLED", "false"),
+            ("CERTSTREAM_TRUSTED_PROXIES", "10.0.0.2, 10.0.0.3"),
+            ("CERTSTREAM_CONNECTION_LIMIT_PER_IP_LIMIT", "6"),
+            ("CERTSTREAM_AUTH_TOKENS", "from-env"),
+        ];
+        let seen = |c: &Config| {
+            format!(
+                "{} {} {} {:?} {} {} {:?} {} {:?} {} {:?}",
+                c.host,
+                c.port,
+                c.buffer_size,
+                c.tls_cert,
+                c.protocols.metrics,
+                c.protocols.sse,
+                c.trusted_proxies,
+                c.connection_limit.enabled,
+                c.connection_limit.per_ip_limit,
+                c.auth.enabled,
+                c.auth.tokens,
+            )
+        };
+
+        assert_eq!(
+            seen(&load_with("env-wins", yaml, &vars)),
+            r#"127.0.0.2 9091 78 Some("b.pem") false true ["10.0.0.2", "10.0.0.3"] true Some(6) true ["from-env"]"#
+        );
+        let blank = vars.map(|(name, _)| (name, " "));
+        assert_eq!(
+            seen(&load_with("env-blank", yaml, &blank)),
+            r#"127.0.0.1 9090 77 Some("a.pem") true true ["10.0.0.1"] true Some(5) true ["from-yaml"]"#
+        );
     }
 
     #[test]
@@ -1434,12 +1539,14 @@ user_agent: "certstream-server-rust/1.5.3 (contact@example.com)"
     }
 
     #[test]
-    fn test_parse_operator_rate_limits_keeps_only_positive_numbers() {
-        let parsed = parse_operator_rate_limits("TrustAsia=10, digicert = 40,geomys=0,bad,x=y,");
+    fn test_parse_operator_rate_limits_accepts_only_positive_numbers() {
+        let parsed = parse_operator_rate_limits("TrustAsia=10, digicert = 40,").unwrap();
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed["TrustAsia"], 10);
         assert_eq!(parsed["digicert"], 40);
-        assert!(parse_operator_rate_limits("").is_empty());
+        for bad in ["geomys=0", "bad", "x=y", "digicert=40,x=y"] {
+            assert!(parse_operator_rate_limits(bad).is_none(), "{bad}");
+        }
     }
 
     #[test]

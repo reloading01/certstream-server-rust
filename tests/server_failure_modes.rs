@@ -182,6 +182,62 @@ fn the_default_config_path_may_be_absent_but_not_unusable() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn environment_values_are_understood_or_reported() {
+    let dir = empty_dir("env-values");
+    std::fs::write(
+        dir.join("config.yaml"),
+        "host: 127.0.0.1\nport: 9090\nauth: {tokens: [s3cret]}\n\
+         connection_limit: {enabled: true, per_ip_limit: 5}\n",
+    )
+    .unwrap();
+
+    for (name, value, line) in [
+        ("CERTSTREAM_AUTH_ENABLED", "1", "Auth enabled: true"),
+        ("CERTSTREAM_AUTH_ENABLED", "True", "Auth enabled: true"),
+        ("CERTSTREAM_AUTH_ENABLED", "YES", "Auth enabled: true"),
+        ("CERTSTREAM_RATE_LIMIT_ENABLED", " on ", "Rate limit enabled: true"),
+        ("CERTSTREAM_CONNECTION_LIMIT_ENABLED", "0", "Connection limit enabled: false"),
+        ("CERTSTREAM_CONNECTION_LIMIT_ENABLED", "Off", "Connection limit enabled: false"),
+        ("CERTSTREAM_HOST", "0.0.0.0", "Host: 0.0.0.0"),
+        ("CERTSTREAM_HOST", "localhost", "Host: 127.0.0.1"),
+        ("CERTSTREAM_HOST", "", "Host: 127.0.0.1"),
+        ("CERTSTREAM_PORT", "", "Port: 9090"),
+    ] {
+        let (code, text) = validate(&dir, &[(name, value)]);
+        assert_eq!(code, Some(0), "{name}={value}: {text}");
+        assert!(text.contains(line), "{name}={value}: {text}");
+        assert!(!text.contains("WARNING"), "{name}={value}: {text}");
+    }
+
+    for (name, value) in [
+        ("CERTSTREAM_AUTH_ENABLED", "ture"),
+        ("CERTSTREAM_RATE_LIMIT_ENABLED", "maybe"),
+        ("CERTSTREAM_CONNECTION_LIMIT_PER_IP_LIMIT", "50x"),
+        ("CERTSTREAM_CONNECTION_LIMIT_MAX_CONNECTIONS", "many"),
+        ("CERTSTREAM_HOST", "my-host"),
+        ("CERTSTREAM_PORT", "80a80"),
+        ("CERTSTREAM_BUFFER_SIZE", "10k"),
+        ("CERTSTREAM_CT_LOG_STATE_RECOVERY", "never"),
+        ("CERTSTREAM_CT_LOG_OPERATOR_RATE_LIMITS", "digicert=fast"),
+    ] {
+        let (code, text) = validate(&dir, &[(name, value)]);
+        assert_eq!(code, Some(1), "{name}={value}: {text}");
+        assert!(text.contains(name) && text.contains(value), "{name}={value}: {text}");
+    }
+
+    // What Kubernetes sets for a Service named `certstream`.
+    let (code, text) = validate(&dir, &[("CERTSTREAM_PORT", "tcp://10.96.0.7:8080")]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("Port: 9090"), "{text}");
+
+    std::fs::write(dir.join("config.yaml"), "host: my-host\n").unwrap();
+    let (code, text) = validate(&dir, &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("my-host"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `ct_log.state_recovery: fail` must refuse to start on a state file it
 /// cannot parse, rather than silently re-reading every log from the head.
 #[test]
