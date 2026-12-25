@@ -262,18 +262,26 @@ fn upgrade_with_resume(
         Ok(guard) => guard,
         Err(rejection) => return rejection.into_response(),
     };
+    // The buffer does not know what a filter would have matched, and replayed
+    // frames would desynchronise the shared deflate context.
+    let replay = since.zip(state.resume.clone());
     // Before the upgrade, so a rejected filter is an HTTP error the client
     // can read rather than an immediately-closed WebSocket.
     let feed = match state.subscribe_filtered(params, ip) {
+        Ok(Subscription::Filtered(_)) if replay.is_some() => {
+            return (StatusCode::BAD_REQUEST, "`since` cannot be combined with a filter")
+                .into_response();
+        }
         // A filtered stream is a subset of the broadcast, so it cannot share
         // the compressed one.
         Ok(Subscription::Firehose(rx))
-            if deflate::negotiate(
-                req.headers()
-                    .get_all(header::SEC_WEBSOCKET_EXTENSIONS)
-                    .iter()
-                    .filter_map(|v| v.to_str().ok()),
-            ) =>
+            if replay.is_none()
+                && deflate::negotiate(
+                    req.headers()
+                        .get_all(header::SEC_WEBSOCKET_EXTENSIONS)
+                        .iter()
+                        .filter_map(|v| v.to_str().ok()),
+                ) =>
         {
             drop(rx);
             Feed::Deflate {
@@ -288,16 +296,9 @@ fn upgrade_with_resume(
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
     let compressed = matches!(feed, Feed::Deflate { .. });
-    // Only the plain firehose can be resumed: a filtered stream is a subset the
-    // buffer does not hold, and a compressed one shares a deflate context that
-    // replayed frames would desynchronise.
-    let replay = match (since, &state.resume, &feed) {
-        (Some(since), Some(buffer), Feed::Raw { filtered: None, .. }) => {
-            metrics::counter!("certstream_ws_resume_requests").increment(1);
-            Some((Arc::clone(buffer), since))
-        }
-        _ => None,
-    };
+    if replay.is_some() {
+        metrics::counter!("certstream_ws_resume_requests").increment(1);
+    }
 
     let on_upgrade = hyper::upgrade::on(&mut req);
     // `guard` rides into the task rather than being released at the end of
@@ -452,7 +453,7 @@ async fn handle_socket(
     state: Arc<AppState>,
     client_ip: IpAddr,
     _slot: ConnectionGuard,
-    replay: Option<(Arc<crate::resume::ResumeBuffer>, f64)>,
+    replay: Option<(f64, Arc<crate::resume::ResumeBuffer>)>,
 ) {
     let (mut sender, mut receiver) = socket.split();
 
@@ -499,7 +500,7 @@ async fn handle_socket(
     // missed: send the buffer in batches until it has nothing newer, then go
     // live. Whatever the channel dropped meanwhile was in those batches.
     let mut replayed_lag_pending = false;
-    if let Some((buffer, since)) = replay {
+    if let Some((since, buffer)) = replay {
         let mut batch = buffer.since(since);
         let mut replayed = 0u64;
         'replay: while let Some(last) = batch.last_seq {

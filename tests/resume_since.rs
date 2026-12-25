@@ -16,7 +16,8 @@ use certstream_server_rust::resume::ResumeBuffer;
 use certstream_server_rust::websocket::{AppState, ConnectionCounter, handle_lite_stream};
 use futures_util::StreamExt;
 use tokio::sync::broadcast;
-use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{Error, Message, Utf8Bytes};
 use tokio_util::sync::CancellationToken;
 
 async fn serve(
@@ -87,10 +88,10 @@ async fn next_text(
             .unwrap()
             .unwrap()
             .unwrap();
-        if let Message::Text(t) = msg {
-            if !t.contains("heartbeat") {
-                return t.to_string();
-            }
+        if let Message::Text(t) = msg
+            && !t.contains("heartbeat")
+        {
+            return t.to_string();
         }
     }
 }
@@ -126,4 +127,35 @@ async fn without_since_or_without_a_buffer_only_live_messages_arrive() {
     off_tx.send(lite("live")).unwrap();
     assert_eq!(next_text(&mut plain).await, "live");
     assert_eq!(next_text(&mut disabled).await, "live");
+}
+
+/// Browsers and most libraries offer compression unasked. The shared
+/// compressed stream cannot be resumed, so `since` has to win over the offer.
+#[tokio::test]
+async fn since_replays_to_a_client_that_offers_compression() {
+    let buffer = ResumeBuffer::new(30).unwrap();
+    buffer.push(100.0, &Utf8Bytes::from_static("missed"));
+    let (addr, _tx) = serve(Some(buffer)).await;
+
+    let mut request = format!("ws://{addr}/?since=100").into_client_request().unwrap();
+    let offer = "permessage-deflate; client_max_window_bits".parse().unwrap();
+    request.headers_mut().insert("sec-websocket-extensions", offer);
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut ws, response) = tokio_tungstenite::client_async(request, tcp).await.unwrap();
+
+    assert_eq!(response.headers().get("sec-websocket-extensions"), None);
+    assert_eq!(next_text(&mut ws).await, "missed");
+}
+
+/// The buffer cannot tell which messages a filter would have matched. Saying
+/// so beats a stream that starts without the messages the client asked for.
+#[tokio::test]
+async fn since_with_a_filter_is_refused() {
+    let (addr, _tx) = serve(ResumeBuffer::new(30)).await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let url = format!("ws://{addr}/?since=100&domain=example.com");
+    match tokio_tungstenite::client_async(url, tcp).await {
+        Err(Error::Http(response)) => assert_eq!(response.status(), 400),
+        other => panic!("expected a 400, got {other:?}"),
+    }
 }
