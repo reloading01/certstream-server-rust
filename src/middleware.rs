@@ -232,15 +232,15 @@ impl ConnectionLimiter {
             *open += 1;
         }
         let account = account.map(|limit| limit.account);
-        if !self.try_acquire(ip) {
+        let counted = self.try_acquire(ip).inspect_err(|_| {
             if let Some(account) = &account {
                 self.release_account(account);
             }
-            return Err(Rejection::Server);
-        }
+        })?;
         Ok(ConnectionGuard {
             limiter: Arc::clone(self),
             ip,
+            counted,
             account,
         })
     }
@@ -253,11 +253,14 @@ impl ConnectionLimiter {
         });
     }
 
-    fn try_acquire(&self, ip: IpAddr) -> bool {
+    /// Whether the connection was counted, which it is only while the limit is
+    /// on. The answer belongs to the connection: a reload may switch the limit
+    /// before it closes.
+    fn try_acquire(&self, ip: IpAddr) -> Result<bool, Rejection> {
         let config = self.get_config();
 
         if !config.enabled {
-            return true;
+            return Ok(false);
         }
 
         loop {
@@ -266,7 +269,7 @@ impl ConnectionLimiter {
             let current_total = self.total_connections.load(Ordering::Acquire);
             if current_total >= config.max_connections {
                 metrics::counter!("certstream_connection_limit_rejected").increment(1);
-                return false;
+                return Err(Rejection::Server);
             }
 
             if self
@@ -289,13 +292,9 @@ impl ConnectionLimiter {
                 }
             }
             if should_release {
-                self.total_connections.fetch_update(
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                    |v| Some(v.saturating_sub(1)),
-                ).ok();
+                self.total_connections.fetch_sub(1, Ordering::AcqRel);
                 metrics::counter!("certstream_per_ip_limit_rejected").increment(1);
-                return false;
+                return Err(Rejection::Server);
             }
         } else {
             self.per_ip_connections
@@ -304,43 +303,24 @@ impl ConnectionLimiter {
                 .or_insert(1);
         }
 
-        true
+        Ok(true)
     }
 
+    /// Gives back the slot of a counted connection.
     fn release(&self, ip: IpAddr) {
-        let config = self.get_config();
-
-        if !config.enabled {
-            return;
-        }
-
-        // Saturating, because a hot reload can flip `enabled` from false to
-        // true between acquire and release — the acquire never incremented,
-        // and an unchecked decrement would underflow the counter.
-        self.total_connections.fetch_update(
-            Ordering::AcqRel,
-            Ordering::Acquire,
-            |v| Some(v.saturating_sub(1)),
-        ).ok();
-
-        if let Some(mut entry) = self.per_ip_connections.get_mut(&ip) {
-            *entry = entry.saturating_sub(1);
-            if *entry == 0 {
-                drop(entry);
-                self.per_ip_connections.remove(&ip);
-            }
-        }
+        self.total_connections.fetch_sub(1, Ordering::AcqRel);
+        self.per_ip_connections.remove_if_mut(&ip, |_, open| {
+            *open -= 1;
+            *open == 0
+        });
     }
 
     pub fn current_connections(&self) -> u32 {
         self.total_connections.load(Ordering::Relaxed)
     }
 
-    /// Sweep zero-count entries from `per_ip_connections`. `release()` already
-    /// removes entries inline when their count hits zero, but error paths can
-    /// leave zombies (entry decremented to zero by saturating_sub without the
-    /// follow-up remove). This is a belt-and-braces sweep — cheap, idempotent,
-    /// safe to run when the limiter is disabled.
+    /// Sweep zero-count entries from `per_ip_connections`. `release()` removes
+    /// its own; a `per_ip_limit` of 0 leaves one for each address it refuses.
     pub fn cleanup_stale(&self) {
         self.per_ip_connections.retain(|_, count| *count > 0);
     }
@@ -354,12 +334,15 @@ impl ConnectionLimiter {
 pub struct ConnectionGuard {
     limiter: Arc<ConnectionLimiter>,
     ip: IpAddr,
+    counted: bool,
     account: Option<String>,
 }
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
-        self.limiter.release(self.ip);
+        if self.counted {
+            self.limiter.release(self.ip);
+        }
         if let Some(account) = &self.account {
             self.limiter.release_account(account);
         }
@@ -560,29 +543,29 @@ mod tests {
         let ip = test_ip(1);
 
         // Should succeed even though max_connections and per_ip_limit are 1
-        assert!(limiter.try_acquire(ip));
-        assert!(limiter.try_acquire(ip));
-        assert!(limiter.try_acquire(ip));
+        assert!(limiter.try_acquire(ip).is_ok());
+        assert!(limiter.try_acquire(ip).is_ok());
+        assert!(limiter.try_acquire(ip).is_ok());
     }
 
     #[test]
     fn limiter_acquire_within_limits() {
         let limiter = ConnectionLimiter::new(limiter_config(true, 3, None), None);
 
-        assert!(limiter.try_acquire(test_ip(1)));
-        assert!(limiter.try_acquire(test_ip(2)));
-        assert!(limiter.try_acquire(test_ip(3)));
+        assert!(limiter.try_acquire(test_ip(1)).is_ok());
+        assert!(limiter.try_acquire(test_ip(2)).is_ok());
+        assert!(limiter.try_acquire(test_ip(3)).is_ok());
     }
 
     #[test]
     fn limiter_rejects_at_max_connections() {
         let limiter = ConnectionLimiter::new(limiter_config(true, 3, None), None);
 
-        assert!(limiter.try_acquire(test_ip(1)));
-        assert!(limiter.try_acquire(test_ip(2)));
-        assert!(limiter.try_acquire(test_ip(3)));
+        assert!(limiter.try_acquire(test_ip(1)).is_ok());
+        assert!(limiter.try_acquire(test_ip(2)).is_ok());
+        assert!(limiter.try_acquire(test_ip(3)).is_ok());
         // 4th connection should be rejected
-        assert!(!limiter.try_acquire(test_ip(4)));
+        assert!(limiter.try_acquire(test_ip(4)).is_err());
     }
 
     #[test]
@@ -590,12 +573,12 @@ mod tests {
         let limiter = ConnectionLimiter::new(limiter_config(true, 10, Some(2)), None);
         let ip = test_ip(1);
 
-        assert!(limiter.try_acquire(ip));
-        assert!(limiter.try_acquire(ip));
+        assert!(limiter.try_acquire(ip).is_ok());
+        assert!(limiter.try_acquire(ip).is_ok());
         // 3rd from same IP should be rejected
-        assert!(!limiter.try_acquire(ip));
+        assert!(limiter.try_acquire(ip).is_err());
         // Different IP should still work
-        assert!(limiter.try_acquire(test_ip(2)));
+        assert!(limiter.try_acquire(test_ip(2)).is_ok());
     }
 
     #[test]
@@ -603,28 +586,28 @@ mod tests {
         let limiter = ConnectionLimiter::new(limiter_config(true, 2, Some(1)), None);
         let ip = test_ip(1);
 
-        assert!(limiter.try_acquire(ip));
+        assert!(limiter.try_acquire(ip).is_ok());
         // Second from same IP blocked by per-IP limit
-        assert!(!limiter.try_acquire(ip));
+        assert!(limiter.try_acquire(ip).is_err());
 
         limiter.release(ip);
 
         // After release, same IP can acquire again
-        assert!(limiter.try_acquire(ip));
+        assert!(limiter.try_acquire(ip).is_ok());
     }
 
     #[test]
     fn limiter_release_frees_total_slot() {
         let limiter = ConnectionLimiter::new(limiter_config(true, 2, None), None);
 
-        assert!(limiter.try_acquire(test_ip(1)));
-        assert!(limiter.try_acquire(test_ip(2)));
-        assert!(!limiter.try_acquire(test_ip(3)));
+        assert!(limiter.try_acquire(test_ip(1)).is_ok());
+        assert!(limiter.try_acquire(test_ip(2)).is_ok());
+        assert!(limiter.try_acquire(test_ip(3)).is_err());
 
         limiter.release(test_ip(1));
 
         // Slot freed, new IP can connect
-        assert!(limiter.try_acquire(test_ip(3)));
+        assert!(limiter.try_acquire(test_ip(3)).is_ok());
     }
 
     #[test]
@@ -633,11 +616,11 @@ mod tests {
 
         assert_eq!(limiter.current_connections(), 0);
 
-        limiter.try_acquire(test_ip(1));
+        limiter.try_acquire(test_ip(1)).unwrap();
         assert_eq!(limiter.current_connections(), 1);
 
-        limiter.try_acquire(test_ip(2));
-        limiter.try_acquire(test_ip(3));
+        limiter.try_acquire(test_ip(2)).unwrap();
+        limiter.try_acquire(test_ip(3)).unwrap();
         assert_eq!(limiter.current_connections(), 3);
 
         limiter.release(test_ip(2));
@@ -648,10 +631,75 @@ mod tests {
     fn limiter_disabled_does_not_track_connections() {
         let limiter = ConnectionLimiter::new(limiter_config(false, 10, None), None);
 
-        limiter.try_acquire(test_ip(1));
-        limiter.try_acquire(test_ip(2));
+        limiter.try_acquire(test_ip(1)).unwrap();
+        limiter.try_acquire(test_ip(2)).unwrap();
         // When disabled, the atomic counter is never incremented
         assert_eq!(limiter.current_connections(), 0);
+    }
+
+    fn reloading(config: ConnectionLimitConfig) -> (Arc<HotReloadManager>, Arc<ConnectionLimiter>) {
+        let manager = HotReloadManager::new(crate::hot_reload::HotReloadableConfig {
+            connection_limit: config.clone(),
+            rate_limit: Default::default(),
+            auth: Default::default(),
+        });
+        let limiter = ConnectionLimiter::new(config, Some(manager.clone()));
+        (manager, limiter)
+    }
+
+    fn switch(manager: &HotReloadManager, enabled: bool) {
+        let mut config = (*manager.get()).clone();
+        config.connection_limit.enabled = enabled;
+        manager.update(config);
+    }
+
+    #[test]
+    fn a_slot_taken_while_the_limit_was_on_is_returned_after_it_went_off() {
+        let (manager, limiter) = reloading(limiter_config(true, 2, Some(2)));
+        let held = [test_ip(1), test_ip(1)].map(|ip| limiter.acquire(ip, None).unwrap());
+        switch(&manager, false);
+        drop(held);
+        switch(&manager, true);
+
+        assert_eq!(limiter.current_connections(), 0);
+        let _first = limiter.acquire(test_ip(1), None).unwrap();
+        assert!(limiter.acquire(test_ip(1), None).is_ok());
+    }
+
+    #[test]
+    fn closing_an_uncounted_connection_frees_nobody_elses_slot() {
+        let (manager, limiter) = reloading(limiter_config(false, 1, Some(1)));
+        let uncounted = limiter.acquire(test_ip(1), None).unwrap();
+        switch(&manager, true);
+        let _counted = limiter.acquire(test_ip(1), None).unwrap();
+        drop(uncounted);
+
+        assert_eq!(limiter.current_connections(), 1);
+        assert_eq!(limiter.acquire(test_ip(1), None).err(), Some(Rejection::Server));
+    }
+
+    #[test]
+    fn the_per_ip_limit_holds_while_connections_open_and_close_at_once() {
+        let limiter = ConnectionLimiter::new(limiter_config(true, 1000, Some(1)), None);
+        let open = AtomicU32::new(0);
+        let over = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..50_000 {
+                        let Ok(slot) = limiter.acquire(test_ip(1), None) else { continue };
+                        if open.fetch_add(1, Ordering::SeqCst) > 0 {
+                            over.fetch_add(1, Ordering::SeqCst);
+                        }
+                        open.fetch_sub(1, Ordering::SeqCst);
+                        drop(slot);
+                    }
+                });
+            }
+        });
+        assert_eq!(over.into_inner(), 0, "connections opened over the limit");
+        assert_eq!(limiter.current_connections(), 0);
+        assert!(limiter.per_ip_connections.is_empty());
     }
 
     #[test]
