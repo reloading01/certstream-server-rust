@@ -50,7 +50,9 @@ impl TrustedProxies {
                 let prefix = match prefix {
                     96.. if net.is_ipv4() => prefix - 96,
                     33..96 if net.is_ipv4() => {
-                        return Err(format!("`{entry}` covers more than IPv4; use the IPv4 form"));
+                        return Err(format!(
+                            "`{entry}` covers more than IPv4; use the IPv4 form"
+                        ));
                     }
                     _ => prefix,
                 };
@@ -706,7 +708,10 @@ mod tests {
         drop(uncounted);
 
         assert_eq!(limiter.current_connections(), 1);
-        assert_eq!(limiter.acquire(test_ip(1), None).err(), Some(Rejection::Server));
+        assert_eq!(
+            limiter.acquire(test_ip(1), None).err(),
+            Some(Rejection::Server)
+        );
     }
 
     #[test]
@@ -718,7 +723,9 @@ mod tests {
             for _ in 0..8 {
                 scope.spawn(|| {
                     for _ in 0..50_000 {
-                        let Ok(slot) = limiter.acquire(test_ip(1), None) else { continue };
+                        let Ok(slot) = limiter.acquire(test_ip(1), None) else {
+                            continue;
+                        };
                         if open.fetch_add(1, Ordering::SeqCst) > 0 {
                             over.fetch_add(1, Ordering::SeqCst);
                         }
@@ -893,21 +900,25 @@ mod tests {
 
     #[tokio::test]
     async fn account_headers_are_believed_only_from_a_listed_proxy() {
-        use axum::{routing::get, Router};
+        use axum::{Router, routing::get};
         use tower::ServiceExt;
 
         let app = Router::new()
             .route(
                 "/",
                 get(|headers: HeaderMap| async move {
-                    AccountLimit::from_headers(&headers).map_or(StatusCode::NO_CONTENT, |_| StatusCode::OK)
+                    AccountLimit::from_headers(&headers)
+                        .map_or(StatusCode::NO_CONTENT, |_| StatusCode::OK)
                 }),
             )
             .layer(axum::middleware::from_fn_with_state(
                 Arc::new(proxies(&["10.0.0.0/8"])),
                 resolve_client_ip,
             ));
-        for (peer, expected) in [("10.0.0.1", StatusCode::OK), ("198.51.100.7", StatusCode::NO_CONTENT)] {
+        for (peer, expected) in [
+            ("10.0.0.1", StatusCode::OK),
+            ("198.51.100.7", StatusCode::NO_CONTENT),
+        ] {
             let mut req = axum::http::Request::builder()
                 .uri("/")
                 .header(AccountLimit::ACCOUNT_HEADER, "victim")
@@ -916,7 +927,11 @@ mod tests {
                 .unwrap();
             req.extensions_mut()
                 .insert(ConnectInfo(SocketAddr::new(ip(peer), 4000)));
-            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), expected, "{peer}");
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                expected,
+                "{peer}"
+            );
         }
     }
 

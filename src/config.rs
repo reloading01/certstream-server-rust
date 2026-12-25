@@ -34,9 +34,7 @@ impl EnvOverrides {
         Self {
             vars: vars
                 .into_iter()
-                .filter(|(name, value)| {
-                    name.starts_with("CERTSTREAM_") && !value.trim().is_empty()
-                })
+                .filter(|(name, value)| name.starts_with("CERTSTREAM_") && !value.trim().is_empty())
                 .map(|(name, value)| (name, value.trim().to_string()))
                 .collect(),
             read: BTreeSet::new(),
@@ -99,7 +97,10 @@ impl EnvOverrides {
         rate_limit: &mut RateLimitConfig,
         auth: &mut AuthConfig,
     ) {
-        self.set_flag(&mut connection_limit.enabled, "CERTSTREAM_CONNECTION_LIMIT_ENABLED");
+        self.set_flag(
+            &mut connection_limit.enabled,
+            "CERTSTREAM_CONNECTION_LIMIT_ENABLED",
+        );
         self.set(
             &mut connection_limit.max_connections,
             "CERTSTREAM_CONNECTION_LIMIT_MAX_CONNECTIONS",
@@ -138,7 +139,8 @@ pub fn resolve_access(
 ) -> Vec<ConfigValidationError> {
     let mut env = EnvOverrides::from_process();
     env.set_access(connection_limit, rate_limit, auth);
-    env.errors.extend(check_access(connection_limit, rate_limit, auth));
+    env.errors
+        .extend(check_access(connection_limit, rate_limit, auth));
     env.errors
 }
 
@@ -1220,7 +1222,11 @@ impl Config {
     /// Reads `yaml` with nothing in the environment.
     #[cfg(test)]
     pub fn from_yaml(yaml: &str) -> Self {
-        Self::resolve(serde_yaml::from_str(yaml).unwrap(), None, EnvOverrides::new([]))
+        Self::resolve(
+            serde_yaml::from_str(yaml).unwrap(),
+            None,
+            EnvOverrides::new([]),
+        )
     }
 
     fn load_from(mut env: EnvOverrides) -> Self {
@@ -1228,8 +1234,11 @@ impl Config {
         Self::resolve(yaml_config, config_path, env)
     }
 
-    fn resolve(yaml_config: YamlConfig, config_path: Option<String>, mut env: EnvOverrides) -> Self {
-
+    fn resolve(
+        yaml_config: YamlConfig,
+        config_path: Option<String>,
+        mut env: EnvOverrides,
+    ) -> Self {
         let mut host = Ipv4Addr::UNSPECIFIED.into();
         if let Some(raw) = yaml_config.host {
             match parse_host(&raw) {
@@ -1276,44 +1285,107 @@ impl Config {
         env.set_flag(&mut protocols.sse, "CERTSTREAM_SSE_ENABLED");
         env.set_flag(&mut protocols.metrics, "CERTSTREAM_METRICS_ENABLED");
         env.set_flag(&mut protocols.health, "CERTSTREAM_HEALTH_ENABLED");
-        env.set_flag(&mut protocols.example_json, "CERTSTREAM_EXAMPLE_JSON_ENABLED");
+        env.set_flag(
+            &mut protocols.example_json,
+            "CERTSTREAM_EXAMPLE_JSON_ENABLED",
+        );
         env.set_flag(&mut protocols.api, "CERTSTREAM_API_ENABLED");
 
         let mut ct_log = yaml_config.ct_log.unwrap_or_default();
-        env.set(&mut ct_log.retry_max_attempts, "CERTSTREAM_CT_LOG_RETRY_MAX_ATTEMPTS");
-        env.set(&mut ct_log.retry_initial_delay_ms, "CERTSTREAM_CT_LOG_RETRY_INITIAL_DELAY_MS");
-        env.set(&mut ct_log.retry_max_delay_ms, "CERTSTREAM_CT_LOG_RETRY_MAX_DELAY_MS");
-        env.set(&mut ct_log.request_timeout_secs, "CERTSTREAM_CT_LOG_REQUEST_TIMEOUT_SECS");
-        env.set(&mut ct_log.unhealthy_threshold, "CERTSTREAM_CT_LOG_UNHEALTHY_THRESHOLD");
-        env.set(&mut ct_log.healthy_threshold, "CERTSTREAM_CT_LOG_HEALTHY_THRESHOLD");
+        env.set(
+            &mut ct_log.retry_max_attempts,
+            "CERTSTREAM_CT_LOG_RETRY_MAX_ATTEMPTS",
+        );
+        env.set(
+            &mut ct_log.retry_initial_delay_ms,
+            "CERTSTREAM_CT_LOG_RETRY_INITIAL_DELAY_MS",
+        );
+        env.set(
+            &mut ct_log.retry_max_delay_ms,
+            "CERTSTREAM_CT_LOG_RETRY_MAX_DELAY_MS",
+        );
+        env.set(
+            &mut ct_log.request_timeout_secs,
+            "CERTSTREAM_CT_LOG_REQUEST_TIMEOUT_SECS",
+        );
+        env.set(
+            &mut ct_log.unhealthy_threshold,
+            "CERTSTREAM_CT_LOG_UNHEALTHY_THRESHOLD",
+        );
+        env.set(
+            &mut ct_log.healthy_threshold,
+            "CERTSTREAM_CT_LOG_HEALTHY_THRESHOLD",
+        );
         env.set(
             &mut ct_log.health_check_interval_secs,
             "CERTSTREAM_CT_LOG_HEALTH_CHECK_INTERVAL_SECS",
         );
         env.set_some(&mut ct_log.state_file, "CERTSTREAM_CT_LOG_STATE_FILE");
-        env.set(&mut ct_log.state_recovery, "CERTSTREAM_CT_LOG_STATE_RECOVERY");
-        env.set(&mut ct_log.log_refresh_interval_secs, "CERTSTREAM_CT_LOG_REFRESH_INTERVAL_SECS");
-        env.set(&mut ct_log.removed_log_policy, "CERTSTREAM_CT_LOG_REMOVED_POLICY");
-        env.set(&mut ct_log.merkle_verification, "CERTSTREAM_STATIC_CT_MERKLE_VERIFICATION");
+        env.set(
+            &mut ct_log.state_recovery,
+            "CERTSTREAM_CT_LOG_STATE_RECOVERY",
+        );
+        env.set(
+            &mut ct_log.log_refresh_interval_secs,
+            "CERTSTREAM_CT_LOG_REFRESH_INTERVAL_SECS",
+        );
+        env.set(
+            &mut ct_log.removed_log_policy,
+            "CERTSTREAM_CT_LOG_REMOVED_POLICY",
+        );
+        env.set(
+            &mut ct_log.merkle_verification,
+            "CERTSTREAM_STATIC_CT_MERKLE_VERIFICATION",
+        );
         env.set(&mut ct_log.names_tiles, "CERTSTREAM_STATIC_CT_NAMES_TILES");
         env.set(&mut ct_log.batch_size, "CERTSTREAM_CT_LOG_BATCH_SIZE");
-        env.set(&mut ct_log.poll_interval_ms, "CERTSTREAM_CT_LOG_POLL_INTERVAL_MS");
-        env.set(&mut ct_log.fetch_concurrency, "CERTSTREAM_CT_LOG_FETCH_CONCURRENCY");
-        env.set(&mut ct_log.partial_tile_wait_secs, "CERTSTREAM_CT_LOG_PARTIAL_TILE_WAIT_SECS");
-        env.set(&mut ct_log.max_catchup_lag_entries, "CERTSTREAM_CT_LOG_MAX_CATCHUP_LAG_ENTRIES");
-        env.set(&mut ct_log.max_catchup_lag_secs, "CERTSTREAM_CT_LOG_MAX_CATCHUP_LAG_SECS");
-        env.set(&mut ct_log.start_overlap_leaves, "CERTSTREAM_CT_LOG_START_OVERLAP_LEAVES");
+        env.set(
+            &mut ct_log.poll_interval_ms,
+            "CERTSTREAM_CT_LOG_POLL_INTERVAL_MS",
+        );
+        env.set(
+            &mut ct_log.fetch_concurrency,
+            "CERTSTREAM_CT_LOG_FETCH_CONCURRENCY",
+        );
+        env.set(
+            &mut ct_log.partial_tile_wait_secs,
+            "CERTSTREAM_CT_LOG_PARTIAL_TILE_WAIT_SECS",
+        );
+        env.set(
+            &mut ct_log.max_catchup_lag_entries,
+            "CERTSTREAM_CT_LOG_MAX_CATCHUP_LAG_ENTRIES",
+        );
+        env.set(
+            &mut ct_log.max_catchup_lag_secs,
+            "CERTSTREAM_CT_LOG_MAX_CATCHUP_LAG_SECS",
+        );
+        env.set(
+            &mut ct_log.start_overlap_leaves,
+            "CERTSTREAM_CT_LOG_START_OVERLAP_LEAVES",
+        );
         env.set_flag(&mut ct_log.rfc6962_enabled, "CERTSTREAM_RFC6962_ENABLED");
-        env.set_flag(&mut ct_log.static_ct_enabled, "CERTSTREAM_STATIC_CT_ENABLED");
-        env.set(&mut ct_log.checkpoint_signature_mode, "CERTSTREAM_STATIC_CT_CHECKPOINT_SIGNATURE");
+        env.set_flag(
+            &mut ct_log.static_ct_enabled,
+            "CERTSTREAM_STATIC_CT_ENABLED",
+        );
+        env.set(
+            &mut ct_log.checkpoint_signature_mode,
+            "CERTSTREAM_STATIC_CT_CHECKPOINT_SIGNATURE",
+        );
         env.set_some(&mut ct_log.user_agent, "CERTSTREAM_USER_AGENT");
-        env.set_list(&mut ct_log.force_http1_operators, "CERTSTREAM_CT_LOG_FORCE_HTTP1_OPERATORS");
+        env.set_list(
+            &mut ct_log.force_http1_operators,
+            "CERTSTREAM_CT_LOG_FORCE_HTTP1_OPERATORS",
+        );
         env.set_with(
             &mut ct_log.operator_rate_limits,
             "CERTSTREAM_CT_LOG_OPERATOR_RATE_LIMITS",
             parse_operator_rate_limits,
         );
-        env.set_list(&mut ct_log.excluded_operators, "CERTSTREAM_CT_LOG_EXCLUDED_OPERATORS");
+        env.set_list(
+            &mut ct_log.excluded_operators,
+            "CERTSTREAM_CT_LOG_EXCLUDED_OPERATORS",
+        );
         env.set_list(&mut ct_log.excluded_logs, "CERTSTREAM_CT_LOG_EXCLUDED_LOGS");
 
         let mut custom_logs = yaml_config.custom_logs;
@@ -1327,10 +1399,14 @@ impl Config {
                     .map(|log| ("static_logs.poll_interval_ms", &mut log.poll_interval_ms)),
             )
             .filter_map(|(field, ms)| Some((field, ms.as_mut()?)));
-        for (field, ms) in per_log.chain([("ct_log.poll_interval_ms", &mut ct_log.poll_interval_ms)])
+        for (field, ms) in
+            per_log.chain([("ct_log.poll_interval_ms", &mut ct_log.poll_interval_ms)])
         {
             if *ms < MIN_POLL_INTERVAL_MS {
-                env.warn(field, &format!("{ms} is below the minimum, using {MIN_POLL_INTERVAL_MS}"));
+                env.warn(
+                    field,
+                    &format!("{ms} is below the minimum, using {MIN_POLL_INTERVAL_MS}"),
+                );
                 *ms = MIN_POLL_INTERVAL_MS;
             }
         }
@@ -1349,7 +1425,10 @@ impl Config {
 
         let mut hot_reload = yaml_config.hot_reload.unwrap_or_default();
         env.set_flag(&mut hot_reload.enabled, "CERTSTREAM_HOT_RELOAD_ENABLED");
-        env.set_some(&mut hot_reload.watch_path, "CERTSTREAM_HOT_RELOAD_WATCH_PATH");
+        env.set_some(
+            &mut hot_reload.watch_path,
+            "CERTSTREAM_HOT_RELOAD_WATCH_PATH",
+        );
 
         let mut dedup = yaml_config.dedup.unwrap_or_default();
         env.set(&mut dedup.capacity, "CERTSTREAM_DEDUP_CAPACITY");
@@ -1358,7 +1437,10 @@ impl Config {
         let mut streams = yaml_config.streams.unwrap_or_default();
         env.set_flag(&mut streams.full, "CERTSTREAM_STREAM_FULL_ENABLED");
         env.set_flag(&mut streams.lite, "CERTSTREAM_STREAM_LITE_ENABLED");
-        env.set_flag(&mut streams.domains_only, "CERTSTREAM_STREAM_DOMAINS_ONLY_ENABLED");
+        env.set_flag(
+            &mut streams.domains_only,
+            "CERTSTREAM_STREAM_DOMAINS_ONLY_ENABLED",
+        );
         env.set_flag(&mut streams.v2, "CERTSTREAM_STREAM_V2_ENABLED");
 
         let mut nats = yaml_config.nats.unwrap_or_default();
@@ -1433,9 +1515,18 @@ impl Config {
         }
 
         for (field, is_zero) in [
-            ("ct_log.request_timeout_secs", self.ct_log.request_timeout_secs == 0),
-            ("ct_log.health_check_interval_secs", self.ct_log.health_check_interval_secs == 0),
-            ("nats.queue_depth", self.nats.enabled && self.nats.queue_depth == 0),
+            (
+                "ct_log.request_timeout_secs",
+                self.ct_log.request_timeout_secs == 0,
+            ),
+            (
+                "ct_log.health_check_interval_secs",
+                self.ct_log.health_check_interval_secs == 0,
+            ),
+            (
+                "nats.queue_depth",
+                self.nats.enabled && self.nats.queue_depth == 0,
+            ),
         ] {
             if is_zero {
                 errors.push(ConfigValidationError {
@@ -1490,7 +1581,11 @@ impl Config {
             });
         }
 
-        errors.extend(check_access(&self.connection_limit, &self.rate_limit, &self.auth));
+        errors.extend(check_access(
+            &self.connection_limit,
+            &self.rate_limit,
+            &self.auth,
+        ));
 
         if self.ct_log.start_overlap_leaves > MAX_START_OVERLAP_LEAVES {
             errors.push(ConfigValidationError {
@@ -2045,15 +2140,33 @@ port: 9090
     #[test]
     fn numbers_that_break_the_server_are_refused() {
         for (yaml, field) in [
-            ("ct_log: {request_timeout_secs: 0}", "ct_log.request_timeout_secs"),
-            ("ct_log: {health_check_interval_secs: 0}", "ct_log.health_check_interval_secs"),
+            (
+                "ct_log: {request_timeout_secs: 0}",
+                "ct_log.request_timeout_secs",
+            ),
+            (
+                "ct_log: {health_check_interval_secs: 0}",
+                "ct_log.health_check_interval_secs",
+            ),
             ("nats: {enabled: true, queue_depth: 0}", "nats.queue_depth"),
-            ("rate_limit: {enabled: true, refill_rate: .nan}", "rate_limit.refill_rate"),
-            ("rate_limit: {enabled: true, max_tokens: .nan}", "rate_limit.max_tokens"),
-            ("rate_limit: {enabled: true, burst: .nan}", "rate_limit.burst"),
+            (
+                "rate_limit: {enabled: true, refill_rate: .nan}",
+                "rate_limit.refill_rate",
+            ),
+            (
+                "rate_limit: {enabled: true, max_tokens: .nan}",
+                "rate_limit.max_tokens",
+            ),
+            (
+                "rate_limit: {enabled: true, burst: .nan}",
+                "rate_limit.burst",
+            ),
         ] {
             let errors = Config::from_yaml(yaml).validate().err().unwrap_or_default();
-            assert!(errors.iter().any(|e| e.field == field), "{yaml}: {errors:?}");
+            assert!(
+                errors.iter().any(|e| e.field == field),
+                "{yaml}: {errors:?}"
+            );
         }
         for fine in [
             "nats: {enabled: false, queue_depth: 0}",
@@ -2085,7 +2198,10 @@ port: 9090
     #[test]
     fn a_log_level_that_would_silence_the_log_is_refused() {
         for bad in ["inf", "warning", "debgu", "info,hyper=loud"] {
-            let config = Config { log_level: bad.to_string(), ..test_config() };
+            let config = Config {
+                log_level: bad.to_string(),
+                ..test_config()
+            };
             let errors = config.validate().err().unwrap_or_default();
             assert!(errors.iter().any(|e| e.field == "log_level"), "{bad}");
         }
@@ -2096,7 +2212,10 @@ port: 9090
             "warn,certstream_server_rust::ct=trace",
             "certstream_server_rust",
         ] {
-            let config = Config { log_level: good.to_string(), ..test_config() };
+            let config = Config {
+                log_level: good.to_string(),
+                ..test_config()
+            };
             assert!(config.validate().is_ok(), "{good}");
         }
         assert_eq!(Config::from_yaml("log_level: ''").log_level, "info");
@@ -2126,12 +2245,18 @@ port: 9090
                 format!("{:?}", c.dedup),
             ]
         };
-        assert_eq!(sections(&Config::from_yaml(example)), sections(&Config::from_yaml("{}")));
+        assert_eq!(
+            sections(&Config::from_yaml(example)),
+            sections(&Config::from_yaml("{}"))
+        );
 
         let doc: Value = serde_yaml::from_str(example).unwrap();
         for (section, known) in SECTIONS {
             for key in known().iter().filter(|key| !key.starts_with("free_")) {
-                assert!(doc[section].get(key).is_some(), "{section}.{key} is not in the example");
+                assert!(
+                    doc[section].get(key).is_some(),
+                    "{section}.{key} is not in the example"
+                );
             }
         }
     }
@@ -2140,14 +2265,23 @@ port: 9090
     fn half_a_tls_pair_is_refused() {
         // Both name a file that exists, so only the missing half is wrong.
         let file = Some("Cargo.toml".to_string());
-        for (tls_cert, tls_key, missing) in
-            [(file.clone(), None, "tls_key"), (None, file.clone(), "tls_cert")]
-        {
-            let config = Config { tls_cert, tls_key, ..test_config() };
+        for (tls_cert, tls_key, missing) in [
+            (file.clone(), None, "tls_key"),
+            (None, file.clone(), "tls_cert"),
+        ] {
+            let config = Config {
+                tls_cert,
+                tls_key,
+                ..test_config()
+            };
             let errors = config.validate().unwrap_err();
             assert!(errors.iter().any(|e| e.field == missing), "{errors:?}");
         }
-        let both = Config { tls_cert: file.clone(), tls_key: file, ..test_config() };
+        let both = Config {
+            tls_cert: file.clone(),
+            tls_key: file,
+            ..test_config()
+        };
         assert!(both.validate().is_ok());
     }
 

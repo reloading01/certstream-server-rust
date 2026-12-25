@@ -155,7 +155,11 @@ impl Server {
             .unwrap();
         assert!(wait_until_healthy(&client, port, Duration::from_secs(15)).await);
         let base = format!("http://127.0.0.1:{port}");
-        Self { _child: child, client, base }
+        Self {
+            _child: child,
+            client,
+            base,
+        }
     }
 
     async fn stats(&self, token: Option<&str>) -> u16 {
@@ -172,14 +176,25 @@ impl Server {
         std::fs::write(dir.join("config.yaml"), yaml).unwrap();
         let start = Instant::now();
         while self.reloads().await == before {
-            assert!(start.elapsed() < Duration::from_secs(15), "never reloaded: {yaml}");
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "never reloaded: {yaml}"
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
     async fn reloads(&self) -> Option<String> {
-        let metrics = self.client.get(format!("{}/metrics", self.base)).send().await;
-        let body = metrics.expect("/metrics").text().await.expect("read metrics");
+        let metrics = self
+            .client
+            .get(format!("{}/metrics", self.base))
+            .send()
+            .await;
+        let body = metrics
+            .expect("/metrics")
+            .text()
+            .await
+            .expect("read metrics");
         body.lines()
             .find(|line| line.starts_with("certstream_config_reloads "))
             .map(str::to_string)
@@ -195,7 +210,10 @@ async fn a_reload_keeps_what_the_environment_set() {
     let dir = empty_dir("reload-env");
     let yaml = format!("{RELOADING}auth: {{enabled: false, tokens: [from-yaml]}}\n");
     std::fs::write(dir.join("config.yaml"), &yaml).unwrap();
-    let env = [("CERTSTREAM_AUTH_ENABLED", "true"), ("CERTSTREAM_AUTH_TOKENS", "from-env")];
+    let env = [
+        ("CERTSTREAM_AUTH_ENABLED", "true"),
+        ("CERTSTREAM_AUTH_TOKENS", "from-env"),
+    ];
     let server = Server::start(&dir, &env).await;
 
     for edit in 0..2 {

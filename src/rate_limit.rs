@@ -338,7 +338,10 @@ mod tests {
 
     #[test]
     fn a_client_costs_memory_for_the_requests_it_made() {
-        let config = RateLimitConfig { window_max_requests: 1_000_000, ..test_config(true) };
+        let config = RateLimitConfig {
+            window_max_requests: 1_000_000,
+            ..test_config(true)
+        };
         let limiter = RateLimiter::new(config, None);
         limiter.check(ip(5));
         let client = limiter.clients.get(&ip(5)).unwrap();
@@ -350,7 +353,8 @@ mod tests {
         let limiter = RateLimiter::new(test_config(true), None);
         let known = ip(1);
         limiter.check(known);
-        let network = |n: usize| IpAddr::from([0x2001, 0xdb8, (n >> 16) as u16, n as u16, 0, 0, 0, 1]);
+        let network =
+            |n: usize| IpAddr::from([0x2001, 0xdb8, (n >> 16) as u16, n as u16, 0, 0, 0, 1]);
         for n in 0..MAX_TRACKED_CLIENTS + 100 {
             limiter.check(network(n));
         }
@@ -392,7 +396,10 @@ mod tests {
             window_max_requests: 3,
             ..test_config(true)
         };
-        assert!(matches!(used_up(open_window), RateLimitResult::Rejected { .. }));
+        assert!(matches!(
+            used_up(open_window),
+            RateLimitResult::Rejected { .. }
+        ));
         let slow_refill = RateLimitConfig {
             refill_rate: 0.001,
             window_seconds: 0,
@@ -400,7 +407,10 @@ mod tests {
             burst_window_seconds: 0,
             ..test_config(true)
         };
-        assert!(matches!(used_up(slow_refill), RateLimitResult::Rejected { .. }));
+        assert!(matches!(
+            used_up(slow_refill),
+            RateLimitResult::Rejected { .. }
+        ));
     }
 
     #[test]

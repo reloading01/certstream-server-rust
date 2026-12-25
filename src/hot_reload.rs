@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::config::{
-    resolve_access, unknown_yaml_keys, AuthConfig, ConnectionLimitConfig, RateLimitConfig,
+    AuthConfig, ConnectionLimitConfig, RateLimitConfig, resolve_access, unknown_yaml_keys,
 };
 
 #[derive(Debug, Clone)]
@@ -128,9 +128,7 @@ fn load_hot_reloadable_config(
                 connection_limit: cfg
                     .connection_limit
                     .unwrap_or_else(|| current.connection_limit.clone()),
-                rate_limit: cfg
-                    .rate_limit
-                    .unwrap_or_else(|| current.rate_limit.clone()),
+                rate_limit: cfg.rate_limit.unwrap_or_else(|| current.rate_limit.clone()),
                 auth: cfg.auth.unwrap_or_else(|| current.auth.clone()),
             };
             let errors = resolve_access(
@@ -246,7 +244,8 @@ auth:
             std::env::temp_dir().join(format!("certstream-{name}-{}.yaml", std::process::id()))
         };
         let path = named("watched");
-        let limit = |max: u32| format!("connection_limit: {{enabled: true, max_connections: {max}}}\n");
+        let limit =
+            |max: u32| format!("connection_limit: {{enabled: true, max_connections: {max}}}\n");
         std::fs::write(&path, limit(1)).unwrap();
         let manager = HotReloadManager::new(make_default_config());
         let cancel = CancellationToken::new();
@@ -293,7 +292,10 @@ auth:
         let cfg = result.unwrap();
         assert!(cfg.auth.enabled, "auth must NOT be silently disabled");
         assert_eq!(cfg.auth.tokens, vec!["startup-token".to_string()]);
-        assert!(cfg.rate_limit.enabled, "rate-limit must NOT be silently disabled");
+        assert!(
+            cfg.rate_limit.enabled,
+            "rate-limit must NOT be silently disabled"
+        );
     }
 
     #[test]

@@ -120,7 +120,10 @@ fn validate(dir: &Path, env: &[(&str, &str)]) -> (Option<i32>, String) {
         .output()
         .expect("spawn");
     let text = [out.stdout, out.stderr].concat();
-    (out.status.code(), String::from_utf8_lossy(&text).into_owned())
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&text).into_owned(),
+    )
 }
 
 /// Starting on the defaults would drop the auth and limits the file sets.
@@ -129,15 +132,28 @@ fn an_unusable_config_file_stops_the_server() {
     let dir = empty_dir("unusable-cfg");
     let secured = "auth: {enabled: true, tokens: [s3cret]}\n";
     std::fs::write(dir.join("syntax.yaml"), "this: is: not: valid: yaml: ::").unwrap();
-    std::fs::write(dir.join("type.yaml"), format!("{secured}buffer_size: many\n")).unwrap();
+    std::fs::write(
+        dir.join("type.yaml"),
+        format!("{secured}buffer_size: many\n"),
+    )
+    .unwrap();
     std::fs::write(dir.join("bytes.yaml"), b"auth: {tokens: [\xff]}\n").unwrap();
     std::fs::create_dir(dir.join("directory.yaml")).unwrap();
 
-    for name in ["syntax.yaml", "type.yaml", "bytes.yaml", "directory.yaml", "missing.yaml"] {
+    for name in [
+        "syntax.yaml",
+        "type.yaml",
+        "bytes.yaml",
+        "directory.yaml",
+        "missing.yaml",
+    ] {
         let path = dir.join(name);
         let (code, text) = validate(&dir, &[("CERTSTREAM_CONFIG", path.to_str().unwrap())]);
         assert_eq!(code, Some(1), "{name}: {text}");
-        assert!(text.contains(name), "{name} is not named as the cause: {text}");
+        assert!(
+            text.contains(name),
+            "{name} is not named as the cause: {text}"
+        );
     }
 
     let out = server(&dir)
@@ -147,7 +163,10 @@ fn an_unusable_config_file_stops_the_server() {
         .expect("spawn");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("buffer_size") && !stderr.contains("panicked at"), "{stderr}");
+    assert!(
+        stderr.contains("buffer_size") && !stderr.contains("panicked at"),
+        "{stderr}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -164,7 +183,10 @@ fn the_default_config_path_may_be_absent_but_not_unusable() {
             .arg("--validate-config")
             .output()
             .expect("spawn");
-        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
     };
 
     std::fs::write(&path, "buffer_size: many\n").unwrap();
@@ -196,9 +218,21 @@ fn environment_values_are_understood_or_reported() {
         ("CERTSTREAM_AUTH_ENABLED", "1", "Auth enabled: true"),
         ("CERTSTREAM_AUTH_ENABLED", "True", "Auth enabled: true"),
         ("CERTSTREAM_AUTH_ENABLED", "YES", "Auth enabled: true"),
-        ("CERTSTREAM_RATE_LIMIT_ENABLED", " on ", "Rate limit enabled: true"),
-        ("CERTSTREAM_CONNECTION_LIMIT_ENABLED", "0", "Connection limit enabled: false"),
-        ("CERTSTREAM_CONNECTION_LIMIT_ENABLED", "Off", "Connection limit enabled: false"),
+        (
+            "CERTSTREAM_RATE_LIMIT_ENABLED",
+            " on ",
+            "Rate limit enabled: true",
+        ),
+        (
+            "CERTSTREAM_CONNECTION_LIMIT_ENABLED",
+            "0",
+            "Connection limit enabled: false",
+        ),
+        (
+            "CERTSTREAM_CONNECTION_LIMIT_ENABLED",
+            "Off",
+            "Connection limit enabled: false",
+        ),
         ("CERTSTREAM_HOST", "0.0.0.0", "Host: 0.0.0.0"),
         ("CERTSTREAM_HOST", "localhost", "Host: 127.0.0.1"),
         ("CERTSTREAM_HOST", "", "Host: 127.0.0.1"),
@@ -223,7 +257,10 @@ fn environment_values_are_understood_or_reported() {
     ] {
         let (code, text) = validate(&dir, &[(name, value)]);
         assert_eq!(code, Some(1), "{name}={value}: {text}");
-        assert!(text.contains(name) && text.contains(value), "{name}={value}: {text}");
+        assert!(
+            text.contains(name) && text.contains(value),
+            "{name}={value}: {text}"
+        );
     }
 
     // What Kubernetes sets for a Service named `certstream`.
@@ -255,12 +292,18 @@ fn misspelled_settings_are_reported() {
         std::fs::write(&config, yaml).unwrap();
         let (code, text) = validate(&dir, &[]);
         assert_eq!(code, Some(0), "{yaml}: {text}");
-        assert!(text.contains(&format!("WARNING: {key}: ")), "{yaml}: {text}");
+        assert!(
+            text.contains(&format!("WARNING: {key}: ")),
+            "{yaml}: {text}"
+        );
     }
 
     std::fs::write(&config, "rate_limit: {free_burst: 3}\nauth: {tokens: []}\n").unwrap();
     let (_, text) = validate(&dir, &[]);
-    assert!(!text.contains("WARNING"), "known keys and aliases must be silent: {text}");
+    assert!(
+        !text.contains("WARNING"),
+        "known keys and aliases must be silent: {text}"
+    );
 
     let (code, text) = validate(&dir, &[("CERTSTREAM_AUTH_ENABLE", "true")]);
     assert_eq!(code, Some(0), "{text}");
@@ -279,7 +322,10 @@ fn an_unknown_argument_is_reported() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(0), "{args:?}: {stderr}");
         for arg in args.iter().filter(|arg| **arg != "--validate-config") {
-            assert!(stderr.contains(&format!("WARNING: {arg}: ")), "{args:?}: {stderr}");
+            assert!(
+                stderr.contains(&format!("WARNING: {arg}: ")),
+                "{args:?}: {stderr}"
+            );
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

@@ -197,7 +197,17 @@ mod tests {
 
     #[test]
     fn only_arguments_nothing_reads_are_unknown() {
-        assert!(unknown_args(&args(&["-V", "--dry-run", "--backfill", "--out", "-", "--log"])).is_empty());
+        assert!(
+            unknown_args(&args(&[
+                "-V",
+                "--dry-run",
+                "--backfill",
+                "--out",
+                "-",
+                "--log"
+            ]))
+            .is_empty()
+        );
         assert_eq!(
             unknown_args(&args(&["--dryrun", "--start", "5", "config.yaml"])),
             ["--dryrun", "config.yaml"]

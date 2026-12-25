@@ -319,11 +319,9 @@ async fn main() {
             .watch_path
             .clone()
             .or(config.config_path.clone());
-        manager.clone().start_watching(
-            watch_path,
-            Duration::from_secs(1),
-            shutdown_token.clone(),
-        );
+        manager
+            .clone()
+            .start_watching(watch_path, Duration::from_secs(1), shutdown_token.clone());
         info!("hot reload enabled");
         Some(manager)
     } else {
@@ -1718,8 +1716,7 @@ mod tests {
         config.hot_reload.enabled = hot_reload.is_some();
         assert!(config.validate().is_ok(), "{yaml}");
         let (tx, _) = broadcast::channel(16);
-        let limiter =
-            ConnectionLimiter::new(config.connection_limit.clone(), hot_reload.clone());
+        let limiter = ConnectionLimiter::new(config.connection_limit.clone(), hot_reload.clone());
         let deps = RouterDeps {
             filter_hub: filter::FilterHub::new(tx.clone()),
             tx,
@@ -1734,7 +1731,10 @@ mod tests {
             shutdown_token: CancellationToken::new(),
             resume_buffer: None,
         };
-        (build_router(&config.protocols.clone(), &config, deps), limiter)
+        (
+            build_router(&config.protocols.clone(), &config, deps),
+            limiter,
+        )
     }
 
     async fn status(router: &Router, path: &str, headers: &[(&str, &str)]) -> u16 {
@@ -1746,8 +1746,16 @@ mod tests {
         }
         let mut request = request.body(axum::body::Body::empty()).unwrap();
         let peer: SocketAddr = "10.0.0.1:4000".parse().unwrap();
-        request.extensions_mut().insert(axum::extract::ConnectInfo(peer));
-        router.clone().oneshot(request).await.unwrap().status().as_u16()
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(peer));
+        router
+            .clone()
+            .oneshot(request)
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
     }
 
     const ALL_ROUTES: &str = "protocols: {api: true, sse: true}\nstreams: {v2: true}\n";
@@ -1788,8 +1796,16 @@ mod tests {
         );
         for path in PROTECTED {
             let (router, _) = router_for(&yaml, None);
-            assert_ne!(status(&router, path, &[]).await, 429, "first request to {path}");
-            assert_eq!(status(&router, path, &[]).await, 429, "second request to {path}");
+            assert_ne!(
+                status(&router, path, &[]).await,
+                429,
+                "first request to {path}"
+            );
+            assert_eq!(
+                status(&router, path, &[]).await,
+                429,
+                "second request to {path}"
+            );
             for path in PUBLIC {
                 assert_eq!(status(&router, path, &[]).await, 200, "{path}");
             }
@@ -1803,7 +1819,9 @@ mod tests {
             "{ALL_ROUTES}connection_limit: {{enabled: true, per_ip_limit: 1}}\ntrusted_proxies: [10.0.0.1]\n"
         );
         let (router, limiter) = router_for(&yaml, None);
-        let _held = limiter.acquire("203.0.113.1".parse().unwrap(), None).unwrap();
+        let _held = limiter
+            .acquire("203.0.113.1".parse().unwrap(), None)
+            .unwrap();
         for (client, expected) in [("203.0.113.1", 429), ("203.0.113.2", 200)] {
             let got = status(&router, "/sse", &[("x-forwarded-for", client)]).await;
             assert_eq!(got, expected, "{client}");
