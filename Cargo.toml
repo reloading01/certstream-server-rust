@@ -79,7 +79,6 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 backon = "1"
 dashmap = "6"
 ahash = "0.8"
-notify = { version = "8", features = ["macos_kqueue"] }
 subtle = "2.6"
 arc-swap = "1.9"
 tokio-util = { version = "0.7.18", features = ["full"] }
