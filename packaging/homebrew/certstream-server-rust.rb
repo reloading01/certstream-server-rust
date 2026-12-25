@@ -38,6 +38,7 @@ class CertstreamServerRust < Formula
   service do
     run [opt_bin/"certstream-server-rust"]
     keep_alive true
+    working_dir var/"lib/certstream"
     log_path var/"log/certstream-server-rust.log"
     error_log_path var/"log/certstream-server-rust.log"
     environment_variables CERTSTREAM_CT_LOG_STATE_FILE: var/"lib/certstream/state.json"

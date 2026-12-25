@@ -125,13 +125,14 @@ extended-description = """\
 Monitors every Chrome- and Apple-trusted Certificate Transparency log and \
 streams newly issued TLS certificates over WebSocket and SSE. Speaks both \
 RFC 6962 and the static-ct-api tile protocol from a single binary."""
+depends = "ca-certificates"
 section = "net"
 priority = "optional"
 assets = [
     ["target/release/certstream-server-rust", "usr/bin/", "755"],
     ["README.md", "usr/share/doc/certstream-server-rust/README.md", "644"],
     ["config.example.yaml", "usr/share/doc/certstream-server-rust/config.example.yaml", "644"],
-    ["packaging/certstream-server-rust.default", "etc/default/certstream-server-rust", "644"],
+    ["packaging/certstream-server-rust.default", "etc/default/certstream-server-rust", "640"],
 ]
 conf-files = ["/etc/default/certstream-server-rust"]
 maintainer-scripts = "packaging/"
@@ -146,8 +147,11 @@ assets = [
     { source = "README.md", dest = "/usr/share/doc/certstream-server-rust/README.md", mode = "644", doc = true },
     { source = "config.example.yaml", dest = "/usr/share/doc/certstream-server-rust/config.example.yaml", mode = "644", doc = true },
     { source = "packaging/certstream-server-rust.service", dest = "/usr/lib/systemd/system/certstream-server-rust.service", mode = "644" },
-    { source = "packaging/certstream-server-rust.default", dest = "/etc/default/certstream-server-rust", mode = "644", config = true },
+    { source = "packaging/certstream-server-rust.default", dest = "/etc/default/certstream-server-rust", mode = "640", config = true },
 ]
+
+[package.metadata.generate-rpm.requires]
+ca-certificates = "*"
 
 [profile.release]
 lto = "fat"
@@ -162,4 +166,3 @@ panic = "unwind"
 
 [profile.release.build-override]
 opt-level = 3
-
