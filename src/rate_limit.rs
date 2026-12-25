@@ -1,12 +1,13 @@
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::config::RateLimitConfig;
 use crate::hot_reload::HotReloadManager;
+use crate::middleware::limit_key;
 
 pub struct TokenBucket {
     tokens: f64,
@@ -62,7 +63,7 @@ impl SlidingWindow {
         Self {
             window_size,
             max_requests,
-            timestamps: VecDeque::with_capacity(max_requests as usize),
+            timestamps: VecDeque::new(),
         }
     }
 
@@ -86,6 +87,13 @@ impl SlidingWindow {
         self.max_requests = max_requests;
     }
 }
+
+/// Clients tracked at once, so that whoever holds many networks cannot grow the
+/// map without bound. Clients past it share the `OVERFLOW` entry.
+const MAX_TRACKED_CLIENTS: usize = 100_000;
+/// Not a key `limit_key` can return, since it clears the low half of an IPv6
+/// address.
+const OVERFLOW: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
 
 struct ClientRateLimit {
     token_bucket: TokenBucket,
@@ -122,7 +130,7 @@ impl RateLimiter {
     }
 
     /// Check whether `ip` may make another request right now. Single-tier:
-    /// the limit applies to every IP equally, authenticated or not.
+    /// the limit applies to every client equally, authenticated or not.
     pub fn check(&self, ip: IpAddr) -> RateLimitResult {
         let config = self.get_config();
 
@@ -130,12 +138,18 @@ impl RateLimiter {
             return RateLimitResult::Allowed;
         }
 
+        let mut key = limit_key(ip);
+        // The length locks every shard, so only a new client pays for it.
+        if !self.clients.contains_key(&key) && self.clients.len() >= MAX_TRACKED_CLIENTS {
+            key = OVERFLOW;
+        }
+
         // H-2 fix: extract the Arc<Mutex<…>>, then immediately drop the DashMap
         // RefMut (which held the shard write lock).  Only the inner Mutex is held
         // during the actual rate-limit computation, allowing other IPs in the same
         // shard to be checked concurrently.
         let client_mutex = {
-            let entry = self.clients.entry(ip).or_insert_with(|| {
+            let entry = self.clients.entry(key).or_insert_with(|| {
                 Arc::new(Mutex::new(ClientRateLimit {
                     token_bucket: TokenBucket::new(config.max_tokens, config.refill_rate),
                     sliding_window: SlidingWindow::new(
@@ -300,6 +314,41 @@ mod tests {
         if let RateLimitResult::Rejected { .. } = limiter.check(addr_b) {
             panic!("addr_b should not be affected by addr_a's exhaustion");
         }
+    }
+
+    #[test]
+    fn one_ipv6_network_shares_a_budget() {
+        let limiter = RateLimiter::new(test_config(true), None);
+        let allowed = (1..=50u16)
+            .map(|host| IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, host]))
+            .filter(|addr| matches!(limiter.check(*addr), RateLimitResult::Allowed))
+            .count();
+        assert_eq!(allowed, 7, "max_tokens plus burst, once for the /64");
+    }
+
+    #[test]
+    fn a_client_costs_memory_for_the_requests_it_made() {
+        let config = RateLimitConfig { window_max_requests: 1_000_000, ..test_config(true) };
+        let limiter = RateLimiter::new(config, None);
+        limiter.check(ip(5));
+        let client = limiter.clients.get(&ip(5)).unwrap();
+        assert!(client.lock().sliding_window.timestamps.capacity() < 100);
+    }
+
+    #[test]
+    fn past_the_ceiling_new_clients_share_one_entry() {
+        let limiter = RateLimiter::new(test_config(true), None);
+        let known = ip(1);
+        limiter.check(known);
+        let network = |n: usize| IpAddr::from([0x2001, 0xdb8, (n >> 16) as u16, n as u16, 0, 0, 0, 1]);
+        for n in 0..MAX_TRACKED_CLIENTS + 100 {
+            limiter.check(network(n));
+        }
+
+        assert_eq!(limiter.clients.len(), MAX_TRACKED_CLIENTS + 1);
+        let late = limiter.check(network(MAX_TRACKED_CLIENTS + 200));
+        assert!(matches!(late, RateLimitResult::Rejected { .. }), "{late:?}");
+        assert!(matches!(limiter.check(known), RateLimitResult::Allowed));
     }
 
     #[test]

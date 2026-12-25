@@ -172,6 +172,7 @@ dedup:
 # address, by setting X-Certstream-Account and X-Certstream-Account-Limit on
 # the request. Make the proxy overwrite both, or clients can set their own.
 # With trusted_proxies set, both are ignored from any other address.
+# The per-IP limits here and in rate_limit count an IPv6 /64 as one client.
 connection_limit:
   enabled: false
   max_connections: 10000

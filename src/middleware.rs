@@ -139,6 +139,16 @@ pub async fn resolve_client_ip(
     next.run(req).await
 }
 
+/// What the per-IP limits count as one client: an IPv4 address, or an IPv6 /64,
+/// which a single host can pick addresses from freely. A mapped address is
+/// IPv4, or a dual-stack listener would put every IPv4 client in one /64.
+pub fn limit_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & (u128::MAX << 64)).into()),
+        v4 => v4,
+    }
+}
+
 pub struct ConnectionLimiter {
     hot_reload: Option<Arc<HotReloadManager>>,
     fallback_config: ConnectionLimitConfig,
@@ -232,6 +242,7 @@ impl ConnectionLimiter {
             *open += 1;
         }
         let account = account.map(|limit| limit.account);
+        let ip = limit_key(ip);
         let counted = self.try_acquire(ip).inspect_err(|_| {
             if let Some(account) = &account {
                 self.release_account(account);
@@ -635,6 +646,26 @@ mod tests {
         limiter.try_acquire(test_ip(2)).unwrap();
         // When disabled, the atomic counter is never incremented
         assert_eq!(limiter.current_connections(), 0);
+    }
+
+    #[test]
+    fn limits_count_ipv4_addresses_and_ipv6_networks() {
+        let same = |a: &str, b: &str| limit_key(ip(a)) == limit_key(ip(b));
+        assert!(same("2001:db8::1", "2001:db8::ffff:0:0:2"));
+        assert!(!same("2001:db8::1", "2001:db8:0:1::1"));
+        assert!(!same("198.51.100.1", "198.51.100.2"));
+        assert!(same("::ffff:198.51.100.1", "198.51.100.1"));
+        assert!(!same("::ffff:198.51.100.1", "::ffff:198.51.100.2"));
+    }
+
+    #[test]
+    fn one_ipv6_network_shares_the_per_ip_limit() {
+        let limiter = ConnectionLimiter::new(limiter_config(true, 10, Some(1)), None);
+        let held = limiter.acquire(ip("2001:db8::1"), None).unwrap();
+        assert!(limiter.acquire(ip("2001:db8::2"), None).is_err());
+        assert!(limiter.acquire(ip("2001:db8:0:1::1"), None).is_ok());
+        drop(held);
+        assert!(limiter.acquire(ip("2001:db8::2"), None).is_ok());
     }
 
     fn reloading(config: ConnectionLimitConfig) -> (Arc<HotReloadManager>, Arc<ConnectionLimiter>) {
