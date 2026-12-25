@@ -1,7 +1,6 @@
 use arc_swap::ArcSwap;
-use notify::{Config as NotifyConfig, Event, RecommendedWatcher, RecursiveMode, Watcher};
-use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -37,79 +36,59 @@ impl HotReloadManager {
         metrics::counter!("certstream_config_reloads").increment(1);
     }
 
-    pub fn start_watching(self: Arc<Self>, config_path: Option<String>, cancel: CancellationToken) {
+    /// Compares the file's content every `every` rather than waiting for file
+    /// events, which stop once the file is replaced. A change is applied when
+    /// two looks in a row agree, so a half-written file is not.
+    pub fn start_watching(
+        self: Arc<Self>,
+        config_path: Option<String>,
+        every: Duration,
+        cancel: CancellationToken,
+    ) {
         let Some(path) = config_path else {
             info!("hot reload: no config file specified, disabled");
             return;
         };
 
-        if !Path::new(&path).exists() {
-            warn!(path = %path, "hot reload: config file not found, disabled");
-            return;
-        }
+        let mut applied = match std::fs::read_to_string(&path) {
+            Ok(content) => Some(content),
+            Err(e) => {
+                warn!(path = %path, error = %e, "hot reload: config file cannot be read, disabled");
+                return;
+            }
+        };
+        info!(path = %path, "hot reload: watching config file for changes");
 
-        let path_clone = path.clone();
-        let manager = self.clone();
-
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("failed to build runtime for config watcher");
-
-            rt.block_on(async move {
-                let (tx, mut rx) = tokio::sync::mpsc::channel::<notify::Result<Event>>(100);
-
-                let mut watcher = match RecommendedWatcher::new(
-                    move |res| {
-                        let _ = tx.blocking_send(res);
-                    },
-                    NotifyConfig::default(),
-                ) {
-                    Ok(w) => w,
-                    Err(e) => {
-                        error!(error = %e, "hot reload: failed to create file watcher");
-                        return;
+        tokio::spawn(async move {
+            let mut last_seen = applied.clone();
+            let mut tick = tokio::time::interval(every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        info!("hot reload: shutdown signal received, stopping watcher");
+                        break;
                     }
-                };
-
-                if let Err(e) = watcher.watch(Path::new(&path_clone), RecursiveMode::NonRecursive) {
-                    error!(path = %path_clone, error = %e, "hot reload: failed to watch config file");
-                    return;
+                    _ = tick.tick() => {}
                 }
-
-                info!(path = %path_clone, "hot reload: watching config file for changes");
-
-                loop {
-                    tokio::select! {
-                        _ = cancel.cancelled() => {
-                            info!("hot reload: shutdown signal received, stopping watcher");
-                            break;
-                        }
-                        event = rx.recv() => {
-                            match event {
-                                Some(Ok(event)) => {
-                                    if event.kind.is_modify() || event.kind.is_create() {
-                                        info!("hot reload: config file changed, reloading...");
-                                        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
-                                        let current = manager.get();
-                                        if let Some(new_config) =
-                                            load_hot_reloadable_config(&path_clone, &current)
-                                        {
-                                            manager.update(new_config);
-                                        }
-                                    }
-                                }
-                                Some(Err(e)) => {
-                                    warn!(error = %e, "hot reload: file watch error");
-                                }
-                                None => break,
+                let now = tokio::fs::read_to_string(&path).await.ok();
+                if now == last_seen && now != applied {
+                    match &now {
+                        Some(content) => {
+                            info!("hot reload: config file changed, reloading...");
+                            if let Some(new) = load_hot_reloadable_config(content, &self.get()) {
+                                self.update(new);
                             }
                         }
+                        None => warn!(
+                            path = %path,
+                            "hot reload: config file cannot be read, keeping the current configuration"
+                        ),
                     }
+                    applied = now.clone();
                 }
-            });
+                last_seen = now;
+            }
         });
     }
 }
@@ -123,7 +102,7 @@ impl HotReloadManager {
 /// (`CERTSTREAM_AUTH_ENABLED=true`) and has no explicit `auth:` block would
 /// otherwise lose authentication on the first edit to the config file.
 fn load_hot_reloadable_config(
-    path: &str,
+    content: &str,
     current: &HotReloadableConfig,
 ) -> Option<HotReloadableConfig> {
     use serde::Deserialize;
@@ -138,49 +117,43 @@ fn load_hot_reloadable_config(
         auth: Option<AuthConfig>,
     }
 
-    match std::fs::read_to_string(path) {
-        Ok(content) => match serde_yaml::from_str::<PartialConfig>(&content) {
-            Ok(cfg) => {
-                for key in unknown_yaml_keys(&content) {
-                    warn!(setting = %key, "hot reload: unknown setting, ignored");
-                }
-                let mut config = HotReloadableConfig {
-                    // Missing section → keep current. NEVER fall back to
-                    // Default::default() (which would disable auth/rate-limit).
-                    connection_limit: cfg
-                        .connection_limit
-                        .unwrap_or_else(|| current.connection_limit.clone()),
-                    rate_limit: cfg
-                        .rate_limit
-                        .unwrap_or_else(|| current.rate_limit.clone()),
-                    auth: cfg.auth.unwrap_or_else(|| current.auth.clone()),
-                };
-                let errors = resolve_access(
-                    &mut config.connection_limit,
-                    &mut config.rate_limit,
-                    &mut config.auth,
-                );
-                if !errors.is_empty() {
-                    for e in errors {
-                        error!(setting = %e.field, error = %e.message, "hot reload: file rejected, keeping the current configuration");
-                    }
-                    return None;
-                }
-                info!(
-                    connection_limit_enabled = config.connection_limit.enabled,
-                    rate_limit_enabled = config.rate_limit.enabled,
-                    auth_enabled = config.auth.enabled,
-                    "hot reload: loaded new configuration"
-                );
-                Some(config)
+    match serde_yaml::from_str::<PartialConfig>(content) {
+        Ok(cfg) => {
+            for key in unknown_yaml_keys(content) {
+                warn!(setting = %key, "hot reload: unknown setting, ignored");
             }
-            Err(e) => {
-                error!(error = %e, "hot reload: failed to parse config file");
-                None
+            let mut config = HotReloadableConfig {
+                // Missing section → keep current. NEVER fall back to
+                // Default::default() (which would disable auth/rate-limit).
+                connection_limit: cfg
+                    .connection_limit
+                    .unwrap_or_else(|| current.connection_limit.clone()),
+                rate_limit: cfg
+                    .rate_limit
+                    .unwrap_or_else(|| current.rate_limit.clone()),
+                auth: cfg.auth.unwrap_or_else(|| current.auth.clone()),
+            };
+            let errors = resolve_access(
+                &mut config.connection_limit,
+                &mut config.rate_limit,
+                &mut config.auth,
+            );
+            if !errors.is_empty() {
+                for e in errors {
+                    error!(setting = %e.field, error = %e.message, "hot reload: file rejected, keeping the current configuration");
+                }
+                return None;
             }
-        },
+            info!(
+                connection_limit_enabled = config.connection_limit.enabled,
+                rate_limit_enabled = config.rate_limit.enabled,
+                auth_enabled = config.auth.enabled,
+                "hot reload: loaded new configuration"
+            );
+            Some(config)
+        }
         Err(e) => {
-            error!(error = %e, "hot reload: failed to read config file");
+            error!(error = %e, "hot reload: failed to parse config file");
             None
         }
     }
@@ -189,10 +162,6 @@ fn load_hot_reloadable_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn temp_yaml(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("certstream-reload-{name}-{}.yaml", std::process::id()))
-    }
 
     fn make_default_config() -> HotReloadableConfig {
         HotReloadableConfig {
@@ -229,7 +198,6 @@ mod tests {
 
     #[test]
     fn test_load_valid_yaml() {
-        let dir = temp_yaml("valid");
         let yaml = r#"
 connection_limit:
   enabled: true
@@ -241,51 +209,73 @@ auth:
   tokens:
     - "test-token-123"
 "#;
-        std::fs::write(&dir, yaml).unwrap();
-
-        let result = load_hot_reloadable_config(dir.to_str().unwrap(), &make_default_config());
+        let result = load_hot_reloadable_config(yaml, &make_default_config());
         assert!(result.is_some());
         let config = result.unwrap();
         assert!(config.connection_limit.enabled);
         assert_eq!(config.connection_limit.max_connections, 500);
         assert!(!config.rate_limit.enabled);
         assert!(config.auth.enabled);
-
-        let _ = std::fs::remove_file(&dir);
     }
 
     #[test]
     fn test_load_invalid_yaml() {
-        let dir = temp_yaml("invalid");
-        std::fs::write(&dir, ":::not: [valid yaml").unwrap();
-        let result = load_hot_reloadable_config(dir.to_str().unwrap(), &make_default_config());
+        let result = load_hot_reloadable_config(":::not: [valid yaml", &make_default_config());
         assert!(result.is_none());
-        let _ = std::fs::remove_file(&dir);
     }
 
     #[test]
     fn values_startup_would_refuse_keep_the_current_config() {
-        let path = temp_yaml("refused");
         for yaml in [
             "connection_limit: {enabled: true, max_connections: 0}\n",
             "rate_limit: {enabled: true, refill_rate: -1}\n",
             "auth: {enabled: true}\n",
             "auth: {enabled: true, tokens: [a], header_name: 'X Token'}\n",
         ] {
-            std::fs::write(&path, yaml).unwrap();
-            let loaded = load_hot_reloadable_config(path.to_str().unwrap(), &make_default_config());
+            let loaded = load_hot_reloadable_config(yaml, &make_default_config());
             assert!(loaded.is_none(), "{yaml}");
         }
-        std::fs::remove_file(&path).unwrap();
     }
 
-    #[test]
-    fn test_load_missing_file() {
-        let result = load_hot_reloadable_config(
-            "/tmp/certstream_nonexistent_config_xyz.yaml",
-            &make_default_config(),
+    /// Editors, `sed -i` and ConfigMaps put a new file under the name, and the
+    /// name may be missing for a moment. Every change has to arrive, not only
+    /// the first.
+    #[tokio::test]
+    async fn every_change_is_applied_however_the_file_is_written() {
+        let named = |name: &str| {
+            std::env::temp_dir().join(format!("certstream-{name}-{}.yaml", std::process::id()))
+        };
+        let path = named("watched");
+        let limit = |max: u32| format!("connection_limit: {{enabled: true, max_connections: {max}}}\n");
+        std::fs::write(&path, limit(1)).unwrap();
+        let manager = HotReloadManager::new(make_default_config());
+        let cancel = CancellationToken::new();
+        manager.clone().start_watching(
+            path.to_str().map(str::to_string),
+            Duration::from_millis(5),
+            cancel.clone(),
         );
-        assert!(result.is_none());
+
+        for max in 2..6 {
+            if max % 2 == 0 {
+                let new = named("watched-new");
+                std::fs::write(&new, limit(max)).unwrap();
+                std::fs::rename(&new, &path).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                std::fs::write(&path, limit(max)).unwrap();
+            }
+            let applied = tokio::time::timeout(Duration::from_secs(5), async {
+                while manager.get().connection_limit.max_connections != max {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            assert!(applied.await.is_ok(), "change {max} was not applied");
+        }
+
+        cancel.cancel();
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -293,45 +283,33 @@ auth:
         // An empty YAML must not read as all-defaults, which
         // SILENTLY DISABLED auth/rate-limit even if they were on at startup.
         // Now an empty (or partial) YAML must preserve the current state.
-        let dir = temp_yaml("empty");
-        std::fs::write(&dir, "").unwrap();
-
         let mut current = make_default_config();
         current.auth.enabled = true;
         current.auth.tokens = vec!["startup-token".into()];
         current.rate_limit.enabled = true;
 
-        let result = load_hot_reloadable_config(dir.to_str().unwrap(), &current);
+        let result = load_hot_reloadable_config("", &current);
         assert!(result.is_some());
         let cfg = result.unwrap();
         assert!(cfg.auth.enabled, "auth must NOT be silently disabled");
         assert_eq!(cfg.auth.tokens, vec!["startup-token".to_string()]);
         assert!(cfg.rate_limit.enabled, "rate-limit must NOT be silently disabled");
-
-        let _ = std::fs::remove_file(&dir);
     }
 
     #[test]
     fn test_partial_yaml_only_overrides_specified_sections() {
         // YAML that only sets connection_limit must not touch auth/rate_limit.
-        let dir = temp_yaml("partial");
-        std::fs::write(
-            &dir,
-            "connection_limit:\n  enabled: true\n  max_connections: 42\n",
-        )
-        .unwrap();
+        let yaml = "connection_limit:\n  enabled: true\n  max_connections: 42\n";
 
         let mut current = make_default_config();
         current.auth.enabled = true;
         current.auth.tokens = vec!["startup-token".into()];
         current.rate_limit.enabled = true;
 
-        let result = load_hot_reloadable_config(dir.to_str().unwrap(), &current).unwrap();
+        let result = load_hot_reloadable_config(yaml, &current).unwrap();
         assert!(result.connection_limit.enabled);
         assert_eq!(result.connection_limit.max_connections, 42);
         assert!(result.auth.enabled, "auth must be preserved");
         assert!(result.rate_limit.enabled, "rate_limit must be preserved");
-
-        let _ = std::fs::remove_file(&dir);
     }
 }

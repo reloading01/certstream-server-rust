@@ -319,7 +319,11 @@ async fn main() {
             .watch_path
             .clone()
             .or(config.config_path.clone());
-        manager.clone().start_watching(watch_path, shutdown_token.clone());
+        manager.clone().start_watching(
+            watch_path,
+            Duration::from_secs(1),
+            shutdown_token.clone(),
+        );
         info!("hot reload enabled");
         Some(manager)
     } else {
