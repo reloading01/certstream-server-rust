@@ -94,6 +94,9 @@ static_ct_api = "0.2"
 # Already in the tree via static_ct_api; named here because we use it directly.
 tlog_tiles = "0.2"
 signed_note = "0.2"
+# Not used directly. static_ct_api 0.2 accepts any 0.4.x but does not compile
+# against 0.4.9 and later, which moved to spki 0.8.
+x509-verify = ">=0.4.8, <0.4.9"
 p256 = { version = "0.13", features = ["pkcs8", "ecdsa"] }
 async-nats = "0.50"
 
