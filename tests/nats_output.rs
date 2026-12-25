@@ -604,6 +604,41 @@ async fn a_new_stream_keeps_its_records_and_refuses_when_full() {
 }
 
 #[tokio::test]
+async fn a_full_stream_does_not_stop_reading_or_the_live_stream() {
+    let seen = observe();
+    let (broker, config) = Broker::start(1 << 20);
+    let url = fake_ct(1_024).await;
+    let config = NatsConfig {
+        max_bytes: 100_000,
+        queue_depth: 50,
+        ..config
+    };
+    let sink = nats::start(&config, CancellationToken::new())
+        .await
+        .unwrap();
+    let state = state_from_zero(&url, 1_024, &sink);
+    let mut watch = Watch::start(&url, &state, &sink, StreamConfig::default(), false);
+    until(SOON, || sink.acks.acked_index(&url) == Some(1_024)).await;
+
+    let stored = broker.stored_ids().len();
+    assert!(stored > 0 && stored < 1_024, "stored {stored}");
+    assert_eq!(
+        (watch.live(), sink.acks.acked_index(&url)),
+        (1_024, Some(1_024))
+    );
+    assert_eq!(
+        seen.counter("certstream_nats_dropped_total"),
+        1_024 - stored as u64
+    );
+    let errors = seen.lines("ERROR");
+    assert!(
+        errors.len() == 1 && errors[0].contains("maximum bytes exceeded"),
+        "{errors:?}"
+    );
+    watch.task.abort();
+}
+
+#[tokio::test]
 async fn a_record_dropped_from_a_full_queue_does_not_pin_the_position() {
     let seen = observe();
     let (broker, config) = Broker::start(1 << 20);
@@ -651,6 +686,50 @@ async fn a_record_refused_by_a_stopped_publisher_stays_unsettled() {
             "the refused record was settled"
         );
     }
+}
+
+/// The same error code as a full stream, from a server that is going down.
+#[tokio::test]
+async fn a_store_error_that_is_not_a_limit_is_retried() {
+    let (broker, config) = Broker::start(1 << 20);
+    broker.store_closed.store(true, SeqCst);
+    let sink = nats::start(&config, CancellationToken::new())
+        .await
+        .unwrap();
+    sink.acks.resume_at(LOG, 0);
+    for i in 0..10 {
+        sink.publish(record(i, 100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    broker.store_closed.store(false, SeqCst);
+    assert!(until(SOON, || sink.acks.acked_index(LOG) == Some(10)).await);
+    assert_eq!(broker.stored_ids(), ids(0..10));
+}
+
+#[tokio::test]
+async fn a_record_over_max_payload_is_given_up_on() {
+    let seen = observe();
+    let (broker, config) = Broker::start(1_000);
+    let sink = nats::start(&config, CancellationToken::new())
+        .await
+        .unwrap();
+    sink.acks.resume_at(LOG, 0);
+    for i in 0..5 {
+        sink.publish(record(i, if i == 2 { 2_000 } else { 100 }))
+            .await;
+    }
+    until(Duration::from_secs(4), || {
+        sink.acks.acked_index(LOG) == Some(5)
+    })
+    .await;
+    assert_eq!(sink.acks.acked_index(LOG), Some(5));
+    assert_eq!(broker.stored_ids(), ["log:0", "log:1", "log:3", "log:4"]);
+    assert_eq!(seen.counter("certstream_nats_dropped_total"), 1);
+    let errors = seen.lines("ERROR");
+    assert!(
+        errors.len() == 1 && errors[0].contains("log:2"),
+        "{errors:?}"
+    );
 }
 
 #[tokio::test]
@@ -826,4 +905,76 @@ async fn real_custom_prefix_is_stored() {
         sink.acks.acked_index(&url)
     );
     assert_eq!(stored, 1_024);
+}
+
+#[tokio::test]
+#[ignore = "needs NATS_URL"]
+async fn real_full_stream_keeps_the_feed_running() {
+    let seen = observe();
+    let (context, config) = real("FULL").await;
+    let url = fake_ct(4_096).await;
+    let config = NatsConfig {
+        max_bytes: 1_000_000,
+        queue_depth: 100,
+        subject_prefix: "certstream".into(),
+        ..config
+    };
+    let sink = nats::start(&config, CancellationToken::new())
+        .await
+        .unwrap();
+    let state = state_from_zero(&url, 4_096, &sink);
+    let mut watch = Watch::start(&url, &state, &sink, StreamConfig::default(), false);
+    until(SOON, || sink.acks.acked_index(&url) == Some(4_096)).await;
+    let stored = stream_state(&context, "FULL").await.messages;
+    let dropped = seen.counter("certstream_nats_dropped_total");
+    println!(
+        "stored {stored}, live {}, acked {:?}, certstream_nats_dropped_total {dropped}",
+        watch.live(),
+        sink.acks.acked_index(&url)
+    );
+    println!("{}", seen.lines("ERROR").join("\n"));
+    assert_eq!(
+        (watch.live(), sink.acks.acked_index(&url)),
+        (4_096, Some(4_096))
+    );
+    assert_eq!(stored + dropped, 4_096);
+    assert!(dropped > 0 && seen.lines("ERROR").len() == 1);
+}
+
+/// On a stream made with `retention: interest`, acknowledged records make room.
+#[tokio::test]
+#[ignore = "needs NATS_URL"]
+async fn real_interest_stream_with_a_keeping_up_consumer_never_fills() {
+    let seen = observe();
+    let (context, config) = real("INTEREST").await;
+    let stream = jetstream::stream::Config {
+        name: "INTEREST".into(),
+        subjects: vec!["interest.>".into()],
+        max_bytes: 4_000_000,
+        discard: jetstream::stream::DiscardPolicy::New,
+        retention: jetstream::stream::RetentionPolicy::Interest,
+        ..Default::default()
+    };
+    context.create_stream(stream).await.unwrap();
+    let read = consume(&context, "INTEREST").await;
+    let sink = nats::start(&config, CancellationToken::new())
+        .await
+        .unwrap();
+    sink.acks.resume_at(LOG, 0);
+    // About 38 MB through a 4 MB stream, at the documented 2,000 records a second.
+    let started = Instant::now();
+    for i in 0..20_000 {
+        sink.publish(real_record("interest", i)).await;
+        if i % 20 == 0 {
+            let due = Duration::from_millis(i / 2);
+            tokio::time::sleep(due.saturating_sub(started.elapsed())).await;
+        }
+    }
+    until(SOON, || read.lock().len() == 20_000).await;
+    let dropped = seen.counter("certstream_nats_dropped_total");
+    println!(
+        "published 20000, consumer read {}, dropped {dropped}",
+        read.lock().len()
+    );
+    assert_eq!((dropped, read.lock().len()), (0, 20_000));
 }

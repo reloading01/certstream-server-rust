@@ -19,24 +19,30 @@
 //!   after a restart is deduplicated by the server inside its duplicate
 //!   window instead of appearing twice.
 //!
-//! * **A full stream has a stated behaviour.** The stream is created with
-//!   `discard: new`, so it rejects the write rather than deleting records a
-//!   stopped consumer had not read. `on_full` decides what happens next:
-//!   `block` retries the record until the server stores it and lets the queue
-//!   behind it push back on ingest, `drop` gives up on the record and settles
-//!   its index so the position can move past it.
+//! * **A full stream costs records, not the feed.** The stream is created with
+//!   `discard: new`, so it refuses new records rather than deleting ones a
+//!   stopped consumer had not read. A refused record is given up on in either
+//!   `on_full` mode and shows in the log and in
+//!   `certstream_nats_dropped_total`. Records stay after they are
+//!   acknowledged, so the stream does fill up unless something else trims it.
+//!
+//! * **A broker that does not answer is waited for or not.** Under `block` a
+//!   record is retried until the server answers, and the queue behind it
+//!   pushes back on ingest; under `drop` it is given up on.
 //!
 //! What this does **not** provide: delivery is at-least-once within the
-//! server's own reading, not exactly-once end to end. A record `drop` mode
+//! server's own reading, not exactly-once end to end. A record the output
 //! gave up on is gone, and cross-log duplicates of one certificate are
 //! published as the separate log records they are.
 
 use std::collections::HashMap;
+use std::error::Error as _;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_nats::jetstream::{
-    self,
+    self, ErrorCode,
+    context::{PublishError, PublishErrorKind},
     stream::{DiscardPolicy, RetentionPolicy},
 };
 use parking_lot::Mutex;
@@ -243,7 +249,7 @@ impl NatsSink {
     ///
     /// Under `block` this waits for room. That back-pressure is the point: the
     /// publisher retries the record at the head of the queue until the server
-    /// stores it, so a queue that fills is ingest being told to slow down
+    /// answers, so a queue that fills is ingest being told to slow down
     /// rather than records being lost.
     pub async fn publish(&self, record: Record) -> bool {
         match self.on_full {
@@ -443,7 +449,12 @@ fn spawn_publisher(
                         metrics::counter!("certstream_nats_published_total").increment(1);
                         break;
                     }
-                    Err(reason) => {
+                    Err(Unstored::Refused(reason)) => {
+                        metrics::counter!("certstream_nats_publish_failures_total").increment(1);
+                        losses.give_up(&record, reason);
+                        break;
+                    }
+                    Err(Unstored::Failed(reason)) => {
                         metrics::counter!("certstream_nats_publish_failures_total").increment(1);
                         if cancel.is_cancelled() {
                             break;
@@ -479,12 +490,46 @@ fn spawn_publisher(
     });
 }
 
+/// Why a record is not in the stream.
+enum Unstored {
+    /// The server will not take it: there is no room, or it is too large.
+    Refused(String),
+    /// No answer, or one that says nothing about the record itself.
+    Failed(String),
+}
+
+impl From<PublishError> for Unstored {
+    fn from(error: PublishError) -> Self {
+        let reason = error.to_string();
+        let answer = error
+            .source()
+            .and_then(|source| source.downcast_ref::<jetstream::Error>())
+            .map(jetstream::Error::error_code);
+        let refused = match answer {
+            // Also covers a store that is closing or broken; only running
+            // into one of the stream's limits reads "maximum ... exceeded".
+            Some(ErrorCode::STREAM_STORE_FAILED) => reason.contains("maximum"),
+            Some(
+                ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM
+                | ErrorCode::INSUFFICIENT_RESOURCES
+                | ErrorCode::ACCOUNT_RESOURCES_EXCEEDED,
+            ) => true,
+            _ => error.kind() == PublishErrorKind::MaxPayloadExceeded,
+        };
+        if refused {
+            Self::Refused(reason)
+        } else {
+            Self::Failed(reason)
+        }
+    }
+}
+
 /// One publish attempt: send, then wait for the server to say it stored it.
 async fn store(
     context: &jetstream::Context,
     record: &Record,
     timeout: Duration,
-) -> Result<(), String> {
+) -> Result<(), Unstored> {
     let mut headers = async_nats::HeaderMap::new();
     // Stable across republishes, so a re-read after a restart is the same
     // message to the server rather than a second one.
@@ -492,19 +537,17 @@ async fn store(
 
     let future = context
         .publish_with_headers(record.subject.clone(), headers, record.payload.clone())
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
 
     match tokio::time::timeout(timeout, future.into_future()).await {
         Ok(Ok(_)) => Ok(()),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err("ack timed out".to_string()),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err(Unstored::Failed("ack timed out".to_string())),
     }
 }
 
-/// Exponential backoff, capped. A full stream or a broker outage lasts
-/// minutes, not milliseconds, and retrying faster than that only burns the
-/// connection.
+/// Exponential backoff, capped. A broker outage lasts minutes, not
+/// milliseconds, and retrying faster than that only burns the connection.
 fn retry_delay(attempt: u32) -> Duration {
     const BASE_MS: u64 = 250;
     const MAX_MS: u64 = 30_000;
