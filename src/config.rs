@@ -250,6 +250,21 @@ fn known_keys<'de, T: Deserialize<'de>>() -> &'static [&'static str] {
     keys
 }
 
+type KnownKeys = fn() -> &'static [&'static str];
+
+const SECTIONS: [(&str, KnownKeys); 10] = [
+    ("protocols", known_keys::<ProtocolConfig>),
+    ("ct_log", known_keys::<CtLogConfig>),
+    ("connection_limit", known_keys::<ConnectionLimitConfig>),
+    ("rate_limit", known_keys::<RateLimitConfig>),
+    ("api", known_keys::<ApiConfig>),
+    ("auth", known_keys::<AuthConfig>),
+    ("hot_reload", known_keys::<HotReloadConfig>),
+    ("nats", known_keys::<NatsConfig>),
+    ("streams", known_keys::<StreamConfig>),
+    ("dedup", known_keys::<DedupConfig>),
+];
+
 /// Paths of the keys in a config file that no setting reads.
 pub fn unknown_yaml_keys(content: &str) -> Vec<String> {
     fn check(section: &Value, path: &str, known: &[&str], unknown: &mut Vec<String>) {
@@ -264,20 +279,9 @@ pub fn unknown_yaml_keys(content: &str) -> Vec<String> {
     let doc: Value = serde_yaml::from_str(content).unwrap_or_default();
     let mut unknown = Vec::new();
     check(&doc, "", known_keys::<YamlConfig>(), &mut unknown);
-    for (section, known) in [
-        ("protocols", known_keys::<ProtocolConfig>()),
-        ("ct_log", known_keys::<CtLogConfig>()),
-        ("connection_limit", known_keys::<ConnectionLimitConfig>()),
-        ("rate_limit", known_keys::<RateLimitConfig>()),
-        ("api", known_keys::<ApiConfig>()),
-        ("auth", known_keys::<AuthConfig>()),
-        ("hot_reload", known_keys::<HotReloadConfig>()),
-        ("nats", known_keys::<NatsConfig>()),
-        ("streams", known_keys::<StreamConfig>()),
-        ("dedup", known_keys::<DedupConfig>()),
-    ] {
-        if let Some(section_value) = doc.get(section) {
-            check(section_value, &format!("{section}."), known, &mut unknown);
+    for (section, known) in SECTIONS {
+        if let Some(value) = doc.get(section) {
+            check(value, &format!("{section}."), known(), &mut unknown);
         }
     }
     for (list, known) in [
@@ -2096,6 +2100,40 @@ port: 9090
             assert!(config.validate().is_ok(), "{good}");
         }
         assert_eq!(Config::from_yaml("log_level: ''").log_level, "info");
+    }
+
+    /// Copying the example must not change what the server does.
+    #[test]
+    fn the_example_config_lists_every_setting_at_its_default() {
+        let example = include_str!("../config.example.yaml");
+        assert_eq!(unknown_yaml_keys(example), Vec::<String>::new());
+
+        let sections = |c: &Config| {
+            [
+                format!("{} {} {}", c.host, c.port, c.log_level),
+                format!("{} {}", c.buffer_size, c.resume_seconds),
+                format!("{:?} {:?}", c.tls_cert, c.tls_key),
+                format!("{:?} {:?}", c.custom_logs, c.static_logs),
+                format!("{:?}", c.protocols),
+                format!("{:?}", c.ct_log),
+                format!("{:?} {:?}", c.connection_limit, c.trusted_proxies),
+                format!("{:?}", c.rate_limit),
+                format!("{:?}", c.api),
+                format!("{:?}", c.auth),
+                format!("{:?}", c.hot_reload),
+                format!("{:?}", c.nats),
+                format!("{:?}", c.streams),
+                format!("{:?}", c.dedup),
+            ]
+        };
+        assert_eq!(sections(&Config::from_yaml(example)), sections(&Config::from_yaml("{}")));
+
+        let doc: Value = serde_yaml::from_str(example).unwrap();
+        for (section, known) in SECTIONS {
+            for key in known().iter().filter(|key| !key.starts_with("free_")) {
+                assert!(doc[section].get(key).is_some(), "{section}.{key} is not in the example");
+            }
+        }
     }
 
     #[test]

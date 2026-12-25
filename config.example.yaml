@@ -2,6 +2,14 @@ host: "0.0.0.0"
 port: 8080
 log_level: "info"
 buffer_size: 1000
+# Seconds of lite messages kept so a client that reconnects with
+# /?since=<seen> gets what it missed; 0 is off.
+# (env: CERTSTREAM_RESUME_SECONDS)
+resume_seconds: 0
+# PEM files; set both to serve HTTPS and WSS.
+# (env: CERTSTREAM_TLS_CERT / CERTSTREAM_TLS_KEY)
+tls_cert: null
+tls_key: null
 
 # CT log sources are loaded from a code-owned catalog registry:
 #   - google_v3_usable  (RSA-SHA256 verified; authoritative by default)
@@ -51,8 +59,8 @@ ct_log:
   poll_interval_ms: 1000
   # Get-entries windows / tiles fetched concurrently per watcher during
   # catch-up (1-16). The per-operator token bucket allows a burst of this
-  # size, so the sustained request rate still honours the operator rate
-  # limit. 1 = sequential. (env: CERTSTREAM_CT_LOG_FETCH_CONCURRENCY)
+  # size, 4 at most, so the sustained request rate still honours the operator
+  # rate limit. 1 = sequential. (env: CERTSTREAM_CT_LOG_FETCH_CONCURRENCY)
   fetch_concurrency: 4
   # A caught-up static-CT watcher does not fetch the newest, partial tile until
   # it is full or has stayed partial this long (seconds, 0-600). A full tile is
@@ -101,6 +109,10 @@ ct_log:
   # hash that actually disagrees drops data.
   # (env: CERTSTREAM_STATIC_CT_MERKLE_VERIFICATION)
   merkle_verification: off
+  # Static-CT checkpoint signatures: warn (default) logs and counts a failure
+  # and accepts the checkpoint, enforce rejects it.
+  # (env: CERTSTREAM_STATIC_CT_CHECKPOINT_SIGNATURE)
+  checkpoint_signature_mode: warn
   # Read names from the Sunlight names-tiles extension where a log serves it:
   # off (default) or prefer. Unauthenticated data, published as
   # `dns_entries_unauthenticated`. Requires domains_only to be the only
@@ -162,10 +174,11 @@ ct_log:
   # `google_v3_all: true`.
   catalog_authority_overrides: {}
 
-# Cross-log certificate dedup. Defaults sized for the 2026 RFC6962/static-ct
-# transition where the same cert appears in 3-4 logs in tight 60s MMD windows.
+# Cross-log certificate dedup: the same certificate usually appears in 3-4 logs.
+# At 400 certificates a second the default capacity covers about eight minutes;
+# 1000000 covers all of ttl_secs for about 30 MB more.
 dedup:
-  capacity: 1000000   # max in-flight fingerprints
+  capacity: 200000    # max in-flight fingerprints
   ttl_secs: 900       # 15-minute window - keep above max log MMD
 
 # An authenticating proxy can also cap one account's open streams, from any
@@ -185,8 +198,21 @@ connection_limit:
 # (env: CERTSTREAM_TRUSTED_PROXIES, comma-separated). Empty trusts nothing.
 trusted_proxies: []
 
+# Requests per client, on every route except /health, /metrics and
+# /example.json. A request passes while the window has room and a token is
+# left; once the tokens are gone, `burst` more pass per burst window.
 rate_limit:
   enabled: false
+  max_tokens: 100
+  refill_rate: 10             # tokens per second
+  burst: 20
+  burst_window_seconds: 10
+  window_seconds: 60
+  window_max_requests: 1000
+
+# Certificates kept for /api/cert/{hash}.
+api:
+  cache_capacity: 1000
 
 auth:
   enabled: false
@@ -200,6 +226,19 @@ auth:
 hot_reload:
   enabled: false
   watch_path: null
+
+# Durable output to NATS JetStream, as v2 records under
+# <subject_prefix>.<operator>.<log>.
+nats:
+  enabled: false
+  url: "nats://127.0.0.1:4222"
+  stream: "CERTSTREAM"
+  subject_prefix: "certstream"
+  max_bytes: 8589934592       # the stream refuses new records at this size
+  duplicate_window_secs: 900
+  publish_timeout_secs: 30
+  queue_depth: 10000
+  on_full: block              # block (default) or drop
 
 # Custom RFC6962 logs can optionally set `expected_log_id`, `batch_size`, and/or
 # `poll_interval_ms`. For custom logs, `expected_log_id` declares the CT log ID
@@ -218,13 +257,17 @@ custom_logs: []
 # fetch URL host differs from the submission URL host (e.g. mon.* vs log.*).
 # When omitted, the origin is derived from the URL by stripping scheme and
 # trailing slash.
-static_logs:
-  - name: "Let's Encrypt 'Sycamore' 2026h1"
-    url: "https://mon.sycamore.ct.letsencrypt.org/2026h1/"
-    log_origin: "log.sycamore.ct.letsencrypt.org/2026h1"
-    # expected_log_id: "base64-sha256-log-id"
-    # batch_size: 128
-    # poll_interval_ms: 2000
+# `key` is the log's public key (base64 SPKI); without it the checkpoint
+# signature cannot be verified.
+# Drop the [] when adding an entry.
+static_logs: []
+  # - name: "Example 2027h1"
+  #   url: "https://mon.ct.example.org/2027h1/"
+  #   log_origin: "log.ct.example.org/2027h1"
+  #   key: "base64-spki"
+  #   expected_log_id: "base64-sha256-log-id"
+  #   batch_size: 128
+  #   poll_interval_ms: 2000
 
   # Hybrid: an RFC 6962 log that serves tile data but no checkpoint.
   # `tree_size_source: get_sth` reads the head from /ct/v1/get-sth and the
