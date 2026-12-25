@@ -1,23 +1,25 @@
-//! End-to-end integration test: spawn the release binary in dry-run mode
+//! End-to-end integration test: spawn the server binary in dry-run mode
 //! (so it doesn't actually hit Google's CT list), hit /health and /metrics,
 //! and tear down. Validates the wiring from `Config::load → Router → Axum`
 //! that unit tests can't reach.
 //!
-//! Skipped if the release binary isn't built — run `cargo build --release`
-//! before invoking `cargo test --test server_e2e`. Uses `reqwest` async
-//! (already a runtime dep) to avoid pulling in a new blocking HTTP client.
+//! Uses `reqwest` async (already a runtime dep) to avoid pulling in a new
+//! blocking HTTP client.
 
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn binary_path() -> PathBuf {
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("target");
-    p.push("release");
-    p.push("certstream-server-rust");
-    p
+const BIN: &str = env!("CARGO_BIN_EXE_certstream-server-rust");
+
+/// A directory holding only an empty config file, so the server under test
+/// reads neither the checkout's `config.yaml` nor its state file.
+fn empty_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("certstream-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.yaml"), "").unwrap();
+    dir
 }
 
 /// Pick an unused TCP port by binding ephemeral and immediately releasing.
@@ -51,21 +53,14 @@ async fn wait_until_healthy(client: &reqwest::Client, port: u16, deadline: Durat
 
 #[tokio::test]
 async fn server_serves_health_and_metrics() {
-    let bin = binary_path();
-    if !bin.exists() {
-        eprintln!(
-            "skipping: {} not built (run `cargo build --release`)",
-            bin.display()
-        );
-        return;
-    }
-
+    let dir = empty_dir("e2e");
     let port = pick_port();
-    let child = Command::new(&bin)
+    let child = Command::new(BIN)
+        .current_dir(&dir)
         .env("CERTSTREAM_HOST", "127.0.0.1")
         .env("CERTSTREAM_PORT", port.to_string())
         .env("CERTSTREAM_LOG_LEVEL", "warn")
-        .env("CERTSTREAM_CONFIG", "/nonexistent")
+        .env("CERTSTREAM_CONFIG", dir.join("config.yaml"))
         .arg("--dry-run")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -127,4 +122,6 @@ async fn server_serves_health_and_metrics() {
         .await
         .expect("404");
     assert_eq!(resp.status(), 404);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,44 +1,45 @@
 //! Integration tests for fix #9: server startup failure paths must log
 //! and exit gracefully, never panic-unwind to a useless backtrace.
 //!
-//! These tests spawn the release binary with deliberately bad config and
+//! These tests spawn the server binary with deliberately bad config and
 //! assert: (a) it exits non-zero, (b) it does NOT produce "panicked at"
 //! in stderr (which would indicate `.expect()` blew up).
-//!
-//! Skipped if `target/release/certstream-server-rust` is not built.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-fn binary_path() -> PathBuf {
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("target");
-    p.push("release");
-    p.push("certstream-server-rust");
-    p
+const BIN: &str = env!("CARGO_BIN_EXE_certstream-server-rust");
+
+/// A directory holding only an empty config file.
+fn empty_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("certstream-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.yaml"), "").unwrap();
+    dir
 }
 
-fn skip_if_no_binary() -> Option<PathBuf> {
-    let p = binary_path();
-    if p.exists() { Some(p) } else {
-        eprintln!("skipping: {} not built (run `cargo build --release`)", p.display());
-        None
-    }
+/// The server run from `dir`, so it reads neither the checkout's
+/// `config.yaml` nor its state file.
+fn server(dir: &Path) -> Command {
+    let mut command = Command::new(BIN);
+    command
+        .current_dir(dir)
+        .env("CERTSTREAM_CONFIG", dir.join("config.yaml"))
+        .env("CERTSTREAM_HOST", "127.0.0.1")
+        .env("CERTSTREAM_LOG_LEVEL", "error");
+    command
 }
 
 /// TLS cert path that doesn't exist → must log + graceful exit, no panic.
 #[test]
 fn bad_tls_cert_path_no_panic() {
-    let Some(bin) = skip_if_no_binary() else { return };
+    let dir = empty_dir("bad-tls");
 
-    let out = Command::new(&bin)
-        .env("CERTSTREAM_HOST", "127.0.0.1")
+    let out = server(&dir)
         .env("CERTSTREAM_PORT", "0")  // OS-assigned, irrelevant since TLS fails first
-        .env("CERTSTREAM_LOG_LEVEL", "error")
         .env("CERTSTREAM_TLS_CERT", "/this/does/not/exist/cert.pem")
         .env("CERTSTREAM_TLS_KEY",  "/this/does/not/exist/key.pem")
-        .env("CERTSTREAM_CONFIG",   "/nonexistent")
         .arg("--dry-run")
         .output()
         .expect("spawn");
@@ -46,6 +47,7 @@ fn bad_tls_cert_path_no_panic() {
     // Wait briefly — server should give up immediately on missing TLS files,
     // not hang forever.
     // (Command::output() blocks until child exits.)
+    let _ = std::fs::remove_dir_all(&dir);
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -62,18 +64,15 @@ fn bad_tls_cert_path_no_panic() {
 /// Bind to a port that's already taken → log + graceful exit.
 #[test]
 fn occupied_port_no_panic() {
-    let Some(bin) = skip_if_no_binary() else { return };
+    let dir = empty_dir("occupied-port");
 
     // Hold a port open in this test process.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
     let port = listener.local_addr().unwrap().port();
     // Keep listener alive across the spawn so the bind conflict is real.
 
-    let mut child = Command::new(&bin)
-        .env("CERTSTREAM_HOST", "127.0.0.1")
+    let mut child = server(&dir)
         .env("CERTSTREAM_PORT", port.to_string())
-        .env("CERTSTREAM_LOG_LEVEL", "error")
-        .env("CERTSTREAM_CONFIG", "/nonexistent")
         .arg("--dry-run")
         .stderr(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -98,6 +97,7 @@ fn occupied_port_no_panic() {
     }
 
     drop(listener);
+    let _ = std::fs::remove_dir_all(&dir);
 
     let mut stderr = String::new();
     if let Some(mut s) = child.stderr.take() {
@@ -115,23 +115,16 @@ fn occupied_port_no_panic() {
 /// through serde_yaml which we wrap in a warn!() handler).
 #[test]
 fn garbage_config_no_panic() {
-    let Some(bin) = skip_if_no_binary() else { return };
+    let dir = empty_dir("bad-cfg");
 
-    let tmp = std::env::temp_dir().join(format!(
-        "certstream-bad-cfg-{}.yaml",
-        std::process::id()
-    ));
-    std::fs::write(&tmp, "this: is: not: valid: yaml: ::").unwrap();
+    std::fs::write(dir.join("config.yaml"), "this: is: not: valid: yaml: ::").unwrap();
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
 
-    let mut child = Command::new(&bin)
-        .env("CERTSTREAM_CONFIG", tmp.to_str().unwrap())
-        .env("CERTSTREAM_HOST", "127.0.0.1")
+    let mut child = server(&dir)
         .env("CERTSTREAM_PORT", port.to_string())
-        .env("CERTSTREAM_LOG_LEVEL", "error")
         .arg("--dry-run")
         .stderr(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -144,7 +137,7 @@ fn garbage_config_no_panic() {
     let out = child.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
 
-    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_dir_all(&dir);
 
     assert!(
         !stderr.contains("panicked at"),
@@ -156,12 +149,9 @@ fn garbage_config_no_panic() {
 /// cannot parse, rather than silently re-reading every log from the head.
 #[test]
 fn corrupt_state_file_exits_under_fail_recovery() {
-    let Some(bin) = skip_if_no_binary() else { return };
+    let dir = empty_dir("bad-state");
 
-    let state = std::env::temp_dir().join(format!(
-        "certstream-bad-state-{}.json",
-        std::process::id()
-    ));
+    let state = dir.join("state.json");
     std::fs::write(&state, "{ this is not json").unwrap();
 
     // A real port: state recovery runs after config validation, and port 0
@@ -170,11 +160,8 @@ fn corrupt_state_file_exits_under_fail_recovery() {
     let port = listener.local_addr().unwrap().port();
     drop(listener);
 
-    let out = Command::new(&bin)
-        .env("CERTSTREAM_HOST", "127.0.0.1")
+    let out = server(&dir)
         .env("CERTSTREAM_PORT", port.to_string())
-        .env("CERTSTREAM_LOG_LEVEL", "error")
-        .env("CERTSTREAM_CONFIG", "/nonexistent")
         .env("CERTSTREAM_CT_LOG_STATE_FILE", state.to_str().unwrap())
         .env("CERTSTREAM_CT_LOG_STATE_RECOVERY", "fail")
         .arg("--dry-run")
@@ -182,7 +169,7 @@ fn corrupt_state_file_exits_under_fail_recovery() {
         .expect("spawn");
 
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let _ = std::fs::remove_file(&state);
+    let _ = std::fs::remove_dir_all(&dir);
 
     assert!(
         !stderr.contains("panicked at"),
@@ -199,23 +186,17 @@ fn corrupt_state_file_exits_under_fail_recovery() {
 /// the server boots.
 #[test]
 fn corrupt_state_file_boots_under_fresh_recovery() {
-    let Some(bin) = skip_if_no_binary() else { return };
+    let dir = empty_dir("bad-state-fresh");
 
-    let state = std::env::temp_dir().join(format!(
-        "certstream-bad-state-fresh-{}.json",
-        std::process::id()
-    ));
+    let state = dir.join("state.json");
     std::fs::write(&state, "{ this is not json").unwrap();
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
 
-    let mut child = Command::new(&bin)
-        .env("CERTSTREAM_HOST", "127.0.0.1")
+    let mut child = server(&dir)
         .env("CERTSTREAM_PORT", port.to_string())
-        .env("CERTSTREAM_LOG_LEVEL", "error")
-        .env("CERTSTREAM_CONFIG", "/nonexistent")
         .env("CERTSTREAM_CT_LOG_STATE_FILE", state.to_str().unwrap())
         .arg("--dry-run")
         .stderr(std::process::Stdio::piped())
@@ -227,7 +208,7 @@ fn corrupt_state_file_boots_under_fresh_recovery() {
     let still_running = child.try_wait().expect("try_wait").is_none();
     let _ = child.kill();
     let out = child.wait_with_output().unwrap();
-    let _ = std::fs::remove_file(&state);
+    let _ = std::fs::remove_dir_all(&dir);
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -246,7 +227,7 @@ fn corrupt_state_file_boots_under_fresh_recovery() {
 /// uses plain HTTP, which never touched a provider.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tls_server_starts_and_completes_a_handshake() {
-    let Some(bin) = skip_if_no_binary() else { return };
+    let dir = empty_dir("tls-boot");
     // The client side needs a provider too, for the same reason.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
@@ -263,8 +244,6 @@ async fn tls_server_starts_and_completes_a_handshake() {
         .signed_by(&leaf_key, &rcgen::Issuer::new(ca_params, ca_key))
         .unwrap();
 
-    let dir = std::env::temp_dir().join(format!("certstream-tls-boot-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
     let cert = dir.join("cert.pem");
     let key = dir.join("key.pem");
     std::fs::write(&cert, leaf.pem()).unwrap();
@@ -275,14 +254,11 @@ async fn tls_server_starts_and_completes_a_handshake() {
         .local_addr()
         .unwrap()
         .port();
-    let mut child = Command::new(&bin)
-        .env("CERTSTREAM_HOST", "127.0.0.1")
+    let mut child = server(&dir)
         .env("CERTSTREAM_PORT", port.to_string())
         .env("CERTSTREAM_TLS_CERT", &cert)
         .env("CERTSTREAM_TLS_KEY", &key)
-        .env("CERTSTREAM_CT_LOG_STATE_FILE", dir.join("state.json"))
-        .env("CERTSTREAM_LOG_LEVEL", "error")
-        .env("CERTSTREAM_CONFIG", "/nonexistent")
+        .arg("--dry-run")
         .stderr(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .spawn()
