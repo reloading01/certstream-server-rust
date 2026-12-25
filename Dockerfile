@@ -29,6 +29,9 @@ COPY packaging/docker-healthcheck.sh /usr/local/bin/docker-healthcheck
 # published examples used to mount it at /app/config.yaml, so follow that too.
 RUN mkdir -p /var/lib/certstream && ln -s /app/config.yaml /config.yaml
 
+# Lets `docker run --user 65534` write to a state volume.
+RUN chown 65534:65534 /var/lib/certstream
+
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 CMD ["docker-healthcheck"]
