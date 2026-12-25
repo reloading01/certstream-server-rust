@@ -7,12 +7,14 @@
 //! payload is handed to the group rather than re-rendered per client.
 
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+use futures_util::FutureExt;
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
-use tracing::{debug, info};
+use tracing::{debug, error, info};
 
 use crate::models::{LeafCert, PreSerializedMessage};
 
@@ -165,16 +167,16 @@ fn normalize_domain(raw: &str) -> String {
 /// A wildcard SAN is matched on the name it wildcards, so `*.example.com`
 /// matches a filter for `example.com`.
 fn domain_matches(filter: &str, candidate: &str) -> bool {
-    let candidate = candidate
-        .trim_end_matches('.')
-        .strip_prefix("*.")
-        .unwrap_or_else(|| candidate.trim_end_matches('.'));
+    let candidate = candidate.trim_end_matches('.');
+    // Bytes, because the lengths can put the split inside a UTF-8 character.
+    let candidate = candidate.strip_prefix("*.").unwrap_or(candidate).as_bytes();
+    let filter = filter.as_bytes();
 
     match candidate.len().cmp(&filter.len()) {
         std::cmp::Ordering::Equal => candidate.eq_ignore_ascii_case(filter),
         std::cmp::Ordering::Greater => {
             let (head, tail) = candidate.split_at(candidate.len() - filter.len());
-            head.ends_with('.') && tail.eq_ignore_ascii_case(filter)
+            head.ends_with(b".") && tail.eq_ignore_ascii_case(filter)
         }
         std::cmp::Ordering::Less => false,
     }
@@ -308,57 +310,70 @@ impl FilterHub {
         let mut rx = self.source.subscribe();
         tokio::spawn(async move {
             debug!("filter dispatcher started");
-            loop {
-                let msg = match rx.recv().await {
-                    Ok(msg) => Some(msg),
-                                    // The dispatcher is one subscriber among many and drops
-                    // the same messages a slow client would.
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        metrics::counter!("certstream_filter_dispatch_lagged").increment(n);
-                        // Charged to every group: the messages were lost
-                        // before they could be matched, so any group might
-                        // have wanted them.
-                        for group in self.inner.lock().groups.values() {
-                            group.upstream_gap.fetch_add(n, Ordering::Relaxed);
-                        }
-                        None
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                };
-
-                let mut inner = self.inner.lock();
-                inner.groups.retain(|key, group| {
-                    let live = group.tx.receiver_count() > 0;
-                    if !live {
-                        debug!(filter = %key, "closing empty filter group");
-                    }
-                    live
-                });
-
-                if inner.groups.is_empty() {
-                    inner.dispatching = false;
-                    self.active.store(false, Ordering::Relaxed);
-                    break;
-                }
-
-                if let Some(msg) = msg
-                    // No leaf means the message was serialized before any
-                    // filter existed. Nothing to match on, so it belongs to
-                    // no group.
-                    && let Some(leaf) = msg.leaf.as_deref()
-                {
-                    for group in inner.groups.values() {
-                        if group.filter.matches(leaf) {
-                            let _ = group.tx.send(Arc::clone(&msg));
-                        }
-                    }
-                }
-
-                metrics::gauge!("certstream_filter_groups").set(inner.groups.len() as f64);
+            // `dispatching` stays true across a panic: clearing it would let a
+            // new subscriber start a second dispatcher and deliver twice.
+            while AssertUnwindSafe(self.dispatch(&mut rx)).catch_unwind().await.is_err() {
+                metrics::counter!("certstream_worker_panics").increment(1);
+                self.charge_groups(1);
+                error!("filter dispatcher panicked, continuing with the next message");
             }
             metrics::gauge!("certstream_filter_groups").set(0.0);
             info!("filter dispatcher stopped");
         });
+    }
+
+    /// Reports `n` messages lost before they could be matched to every group,
+    /// because any of them might have wanted them.
+    fn charge_groups(&self, n: u64) {
+        for group in self.inner.lock().groups.values() {
+            group.upstream_gap.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    async fn dispatch(&self, rx: &mut broadcast::Receiver<Arc<PreSerializedMessage>>) {
+        loop {
+            let msg = match rx.recv().await {
+                Ok(msg) => Some(msg),
+                // The dispatcher is one subscriber among many and drops
+                // the same messages a slow client would.
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    metrics::counter!("certstream_filter_dispatch_lagged").increment(n);
+                    self.charge_groups(n);
+                    None
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
+
+            let mut inner = self.inner.lock();
+            inner.groups.retain(|key, group| {
+                let live = group.tx.receiver_count() > 0;
+                if !live {
+                    debug!(filter = %key, "closing empty filter group");
+                }
+                live
+            });
+
+            if inner.groups.is_empty() {
+                inner.dispatching = false;
+                self.active.store(false, Ordering::Relaxed);
+                break;
+            }
+
+            if let Some(msg) = msg
+                // No leaf means the message was serialized before any
+                // filter existed. Nothing to match on, so it belongs to
+                // no group.
+                && let Some(leaf) = msg.leaf.as_deref()
+            {
+                for group in inner.groups.values() {
+                    if group.filter.matches(leaf) {
+                        let _ = group.tx.send(Arc::clone(&msg));
+                    }
+                }
+            }
+
+            metrics::gauge!("certstream_filter_groups").set(inner.groups.len() as f64);
+        }
     }
 }
 
@@ -388,6 +403,17 @@ mod tests {
             as_der: None,
             extensions: Default::default(),
         }
+    }
+
+    fn message(domains: &[&str]) -> Arc<PreSerializedMessage> {
+        let text = tokio_tungstenite::tungstenite::Utf8Bytes::from_static("x");
+        Arc::new(PreSerializedMessage {
+            full: text.clone(),
+            lite: text.clone(),
+            domains_only: text.clone(),
+            v2: text,
+            leaf: Some(Arc::new(leaf_with(domains, "R10", "Let's Encrypt"))),
+        })
     }
 
     fn filter(domain: Option<&str>, issuer: Option<&str>) -> Filter {
@@ -428,6 +454,17 @@ mod tests {
         let deeper = filter(Some("sub.example.com"), None);
         assert!(deeper.matches(&leaf_with(&["*.sub.example.com"], "R10", "X")));
         assert!(!deeper.matches(&leaf_with(&["*.other.example.com"], "R10", "X")));
+    }
+
+    /// Certificate names are not always ASCII: an organisation name in the CN
+    /// ends up in `all_domains`, and no filter length may split a character.
+    #[test]
+    fn a_name_outside_ascii_is_compared_like_any_other() {
+        let leaf = leaf_with(&["Stadtwerke Köln GmbH", "www.köln.example"], "R10", "X");
+        for len in 1..30 {
+            assert!(!filter(Some(&"a".repeat(len)), None).matches(&leaf), "{len} bytes");
+        }
+        assert!(filter(Some("köln.example"), None).matches(&leaf));
     }
 
     #[test]
@@ -571,5 +608,19 @@ mod tests {
 
         // An existing group still accepts more subscribers at the ceiling.
         assert!(hub.subscribe(filter(Some("d0.com"), None)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_name_outside_ascii_does_not_stop_the_dispatcher() {
+        let (tx, _rx) = broadcast::channel(16);
+        let hub = FilterHub::new(tx.clone());
+        let mut sub = hub.subscribe(filter(Some("example.com"), None)).unwrap();
+
+        tx.send(message(&["Stadtwerke Köln GmbH xx"])).unwrap();
+        tokio::task::yield_now().await;
+        tx.send(message(&["www.example.com"])).unwrap();
+
+        let got = tokio::time::timeout(std::time::Duration::from_secs(2), sub.rx.recv()).await;
+        assert!(got.is_ok(), "the subscriber stopped receiving");
     }
 }
