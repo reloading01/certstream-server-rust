@@ -25,12 +25,14 @@ RUN apk add --no-cache ca-certificates curl
 COPY --from=builder /usr/local/bin/certstream-server-rust /usr/local/bin/
 COPY packaging/docker-healthcheck.sh /usr/local/bin/docker-healthcheck
 
-# The server looks for config.yaml in its working directory, which is /. The
-# published examples used to mount it at /app/config.yaml, so follow that too.
-RUN mkdir -p /var/lib/certstream && ln -s /app/config.yaml /config.yaml
+# The default state file is relative, so the working directory must be writable.
+# /config.yaml is where images up to 1.7.7 looked; mounts there keep working.
+RUN mkdir -p /app /var/lib/certstream && \
+    ln -s /config.yaml /app/config.yaml && \
+    chown 65534:65534 /app /var/lib/certstream
 
-# Lets `docker run --user 65534` write to a state volume.
-RUN chown 65534:65534 /var/lib/certstream
+WORKDIR /app
+USER 65534:65534
 
 EXPOSE 8080
 
