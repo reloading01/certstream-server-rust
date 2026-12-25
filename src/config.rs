@@ -1068,6 +1068,30 @@ impl std::str::FromStr for NatsOnFull {
     }
 }
 
+/// When the server deletes a stored record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NatsRetention {
+    /// Never, so the stream fills up to `max_bytes`.
+    #[default]
+    Limits,
+    /// Once every consumer has acknowledged it. A record published while the
+    /// stream has no consumer is not kept at all.
+    Interest,
+}
+
+impl std::str::FromStr for NatsRetention {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "limits" => Ok(Self::Limits),
+            "interest" => Ok(Self::Interest),
+            _ => Err(()),
+        }
+    }
+}
+
 /// Optional durable output to NATS JetStream.
 #[derive(Debug, Clone, Deserialize)]
 pub struct NatsConfig {
@@ -1085,6 +1109,9 @@ pub struct NatsConfig {
     /// oldest records — see [`NatsOnFull`].
     #[serde(default = "default_nats_max_bytes")]
     pub max_bytes: i64,
+    /// Only used when the stream is created; one that exists keeps its own.
+    #[serde(default)]
+    pub retention: NatsRetention,
     /// How long the server remembers a `Nats-Msg-Id`. A restart that re-reads
     /// entries republishes them with the same id; inside this window the
     /// server recognises them and stores one copy. Set it wider than the
@@ -1110,6 +1137,7 @@ impl Default for NatsConfig {
             stream: default_nats_stream(),
             subject_prefix: default_nats_subject_prefix(),
             max_bytes: default_nats_max_bytes(),
+            retention: NatsRetention::default(),
             duplicate_window_secs: default_nats_duplicate_window_secs(),
             publish_timeout_secs: default_nats_publish_timeout_secs(),
             queue_depth: default_nats_queue_depth(),
@@ -1472,6 +1500,7 @@ impl Config {
         env.set(&mut nats.stream, "CERTSTREAM_NATS_STREAM");
         env.set(&mut nats.subject_prefix, "CERTSTREAM_NATS_SUBJECT_PREFIX");
         env.set(&mut nats.max_bytes, "CERTSTREAM_NATS_MAX_BYTES");
+        env.set(&mut nats.retention, "CERTSTREAM_NATS_RETENTION");
         env.set(&mut nats.on_full, "CERTSTREAM_NATS_ON_FULL");
 
         env.warn_unknown();
@@ -1839,6 +1868,33 @@ mod tests {
     fn a_token_of_the_wrong_type_is_not_repeated_in_the_error() {
         let error = serde_yaml::from_str::<AuthConfig>("tokens: s3cret").unwrap_err();
         assert!(!error.to_string().contains("s3cret"), "{error}");
+    }
+
+    #[test]
+    fn nats_retention_is_read_from_yaml_and_the_environment() {
+        assert_eq!(
+            Config::from_yaml("{}").nats.retention,
+            NatsRetention::Limits
+        );
+        let yaml = "nats: {retention: interest}\n";
+        assert_eq!(
+            Config::from_yaml(yaml).nats.retention,
+            NatsRetention::Interest
+        );
+        let env = |value| {
+            load_with(
+                "nats-retention",
+                yaml,
+                &[("CERTSTREAM_NATS_RETENTION", value)],
+            )
+        };
+        assert_eq!(env("limits").nats.retention, NatsRetention::Limits);
+        for config in [
+            env("workqueue"),
+            load_with("nats-retention-bad", "nats: {retention: workqueue}\n", &[]),
+        ] {
+            assert!(config.validate().is_err());
+        }
     }
 
     #[test]

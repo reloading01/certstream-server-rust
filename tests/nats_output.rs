@@ -17,7 +17,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use certstream_server_rust::api::{CertificateCache, LogTracker, ServerStats};
 use certstream_server_rust::config::{
-    CtLogConfig, CustomCtLog, NatsConfig, NatsOnFull, StateRecovery, StaticCtLog, StreamConfig,
+    CtLogConfig, CustomCtLog, NatsConfig, NatsOnFull, NatsRetention, StateRecovery, StaticCtLog,
+    StreamConfig,
 };
 use certstream_server_rust::ct::static_ct::{IssuerCache, run_static_ct_watcher};
 use certstream_server_rust::ct::watcher::run_watcher_with_cache;
@@ -626,6 +627,54 @@ async fn a_new_stream_keeps_its_records_and_refuses_when_full() {
 }
 
 #[tokio::test]
+async fn an_interest_stream_is_created_and_warns_until_it_has_a_consumer() {
+    let seen = observe();
+    let (broker, config) = Broker::start(1 << 20);
+    let config = NatsConfig {
+        retention: NatsRetention::Interest,
+        ..config
+    };
+    nats::start(&config, CancellationToken::new())
+        .await
+        .unwrap();
+    let created = broker.streams.lock()["CERTSTREAM"].clone();
+    assert_eq!(
+        (&created["retention"], &created["discard"]),
+        (&json!("interest"), &json!("new"))
+    );
+    let warnings = seen.lines("WARN");
+    assert!(
+        warnings.len() == 1 && warnings[0].contains("no consumer"),
+        "{warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_stream_with_another_retention_is_reported_and_left_alone() {
+    for (configured, existing) in [
+        (NatsRetention::Interest, "limits"),
+        (NatsRetention::Limits, "interest"),
+        (NatsRetention::Limits, "workqueue"),
+    ] {
+        let seen = observe();
+        let (broker, config) = Broker::start(1 << 20);
+        broker.add_stream("CERTSTREAM", json!({"retention": existing}));
+        let before = broker.streams.lock()["CERTSTREAM"].clone();
+        let config = NatsConfig {
+            retention: configured,
+            ..config
+        };
+        nats::start(&config, CancellationToken::new())
+            .await
+            .unwrap();
+        let warnings = seen.lines("WARN").join("\n");
+        let expected = format!("retention is {existing}, not ");
+        assert!(warnings.contains(&expected), "{expected}: {warnings}");
+        assert_eq!(broker.streams.lock()["CERTSTREAM"], before);
+    }
+}
+
+#[tokio::test]
 async fn a_full_stream_does_not_stop_reading_or_the_live_stream() {
     let seen = observe();
     let (broker, config) = Broker::start(1 << 20);
@@ -1152,25 +1201,21 @@ async fn real_full_stream_keeps_the_feed_running() {
     assert!(dropped > 0 && seen.lines("ERROR").len() == 1);
 }
 
-/// On a stream made with `retention: interest`, acknowledged records make room.
+/// Under `retention: interest`, acknowledged records make room.
 #[tokio::test]
 #[ignore = "needs NATS_URL"]
 async fn real_interest_stream_with_a_keeping_up_consumer_never_fills() {
     let seen = observe();
     let (context, config) = real("INTEREST").await;
-    let stream = jetstream::stream::Config {
-        name: "INTEREST".into(),
-        subjects: vec!["interest.>".into()],
+    let config = NatsConfig {
         max_bytes: 4_000_000,
-        discard: jetstream::stream::DiscardPolicy::New,
-        retention: jetstream::stream::RetentionPolicy::Interest,
-        ..Default::default()
+        retention: NatsRetention::Interest,
+        ..config
     };
-    context.create_stream(stream).await.unwrap();
-    let read = consume(&context, "INTEREST").await;
     let sink = nats::start(&config, CancellationToken::new())
         .await
         .unwrap();
+    let read = consume(&context, "INTEREST").await;
     sink.acks.resume_at(LOG, 0);
     // About 38 MB through a 4 MB stream, at the documented 2,000 records a second.
     let started = Instant::now();

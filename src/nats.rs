@@ -23,8 +23,9 @@
 //!   `discard: new`, so it refuses new records rather than deleting ones a
 //!   stopped consumer had not read. A refused record is given up on in either
 //!   `on_full` mode and shows in the log and in
-//!   `certstream_nats_dropped_total`. Records stay after they are
-//!   acknowledged, so the stream does fill up unless something else trims it.
+//!   `certstream_nats_dropped_total`. By default records stay after they are
+//!   acknowledged, so the stream does fill up unless something else trims it;
+//!   under `retention: interest` the server deletes them.
 //!
 //! * **A broker that does not answer is waited for or not.** Under `block` a
 //!   record is retried until the server answers, and the queue behind it
@@ -53,7 +54,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-use crate::config::{NatsConfig, NatsOnFull};
+use crate::config::{NatsConfig, NatsOnFull, NatsRetention};
 use crate::ct::static_ct::subject_token;
 
 /// One record on its way to JetStream.
@@ -310,6 +311,7 @@ pub async fn start(
         // A full stream has to refuse the write so the publisher finds out, not
         // delete records a stopped consumer had not read yet.
         discard: DiscardPolicy::New,
+        retention: retention_policy(config),
         duplicate_window: Duration::from_secs(config.duplicate_window_secs),
         ..Default::default()
     };
@@ -402,6 +404,13 @@ fn captures(subjects: &[String], subject: &str) -> bool {
     })
 }
 
+fn retention_policy(config: &NatsConfig) -> RetentionPolicy {
+    match config.retention {
+        NatsRetention::Limits => RetentionPolicy::Limits,
+        NatsRetention::Interest => RetentionPolicy::Interest,
+    }
+}
+
 /// Log what the stream is really set to. One that already existed keeps its
 /// own settings, whatever the config says.
 fn report_stream(info: &jetstream::stream::Info, config: &NatsConfig) {
@@ -433,6 +442,13 @@ fn report_stream(info: &jetstream::stream::Info, config: &NatsConfig) {
             config.duplicate_window_secs
         ));
     }
+    if actual.retention != retention_policy(config) {
+        differences.push(format!(
+            "retention is {}, not {}",
+            format!("{:?}", actual.retention).to_lowercase(),
+            format!("{:?}", config.retention).to_lowercase()
+        ));
+    }
     if actual.discard == DiscardPolicy::Old {
         differences
             .push("discard is old, so a full stream deletes records nobody has read".to_string());
@@ -447,7 +463,7 @@ fn report_stream(info: &jetstream::stream::Info, config: &NatsConfig) {
     if actual.retention == RetentionPolicy::Limits && actual.max_age.is_zero() {
         warn!(
             stream = %actual.name,
-            "retention is limits: acknowledged records stay, and once the stream is full new ones are lost"
+            "retention is limits: acknowledged records stay, and once the stream is full new ones are lost; nats.retention: interest creates a stream that deletes them"
         );
     }
     if actual.retention != RetentionPolicy::Limits && info.state.consumer_count == 0 {

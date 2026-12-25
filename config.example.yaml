@@ -235,6 +235,10 @@ nats:
   stream: "CERTSTREAM"
   subject_prefix: "certstream"
   max_bytes: 8589934592       # the stream refuses new records at this size
+  # limits keeps every record until max_bytes. interest deletes a record once
+  # every consumer has acknowledged it, and keeps nothing while the stream has no
+  # consumer. Only used when the server creates the stream.
+  retention: limits
   duplicate_window_secs: 900
   publish_timeout_secs: 30
   queue_depth: 10000
