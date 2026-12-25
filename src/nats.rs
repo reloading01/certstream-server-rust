@@ -297,7 +297,7 @@ pub async fn start(
         })
         .connect(&config.url)
         .await?;
-    let context = jetstream::new(client);
+    let mut context = jetstream::new(client);
 
     let stream_config = jetstream::stream::Config {
         name: config.stream.clone(),
@@ -310,6 +310,8 @@ pub async fn start(
         ..Default::default()
     };
     let stream = context.get_or_create_stream(stream_config).await?;
+    // The client gives up on an ack after its own timeout, 5 seconds unless set.
+    context.set_timeout(Duration::from_secs(config.publish_timeout_secs));
     let info = stream.cached_info();
     report_stream(info, config);
 

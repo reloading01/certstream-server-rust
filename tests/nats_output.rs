@@ -821,6 +821,33 @@ async fn a_record_over_max_payload_is_given_up_on() {
 }
 
 #[tokio::test]
+async fn an_ack_is_waited_for_as_long_as_configured() {
+    let (broker, config) = Broker::start(1 << 20);
+    let config = NatsConfig {
+        on_full: NatsOnFull::Drop,
+        publish_timeout_secs: 30,
+        ..config
+    };
+    let sink = nats::start(&config, CancellationToken::new())
+        .await
+        .unwrap();
+    sink.acks.resume_at(LOG, 0);
+    broker.hold.store(true, SeqCst);
+    sink.publish(record(0, 100)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    while sink.acks.acked_index(LOG) == Some(0) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let waited = started.elapsed().as_secs_f64();
+    assert!(
+        (29.0..31.0).contains(&waited),
+        "gave up after {waited:.1} s"
+    );
+}
+
+#[tokio::test]
 async fn a_watcher_stopped_while_publishing_leaves_no_hole() {
     let (broker, config) = Broker::start(1 << 20);
     let url = fake_ct(1_024).await;
