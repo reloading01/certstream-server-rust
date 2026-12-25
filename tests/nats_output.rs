@@ -401,6 +401,35 @@ async fn until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
 const SOON: Duration = Duration::from_secs(10);
 
 #[tokio::test]
+async fn a_watcher_stopped_while_publishing_leaves_no_hole() {
+    let (broker, config) = Broker::start(1 << 20);
+    let url = fake_ct(1_024).await;
+    let config = NatsConfig {
+        queue_depth: 10,
+        publish_timeout_secs: 1,
+        ..config
+    };
+    let sink = nats::start(&config, CancellationToken::new())
+        .await
+        .unwrap();
+    let state = state_from_zero(&url, 1_024, &sink);
+    broker.hold.store(true, SeqCst);
+    let watch = Watch::start(&url, &state, &sink, StreamConfig::default(), false);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    watch.task.abort();
+    let _ = watch.task.await;
+
+    broker.hold.store(false, SeqCst);
+    let watch = Watch::start(&url, &state, &sink, StreamConfig::default(), false);
+    until(SOON, || sink.acks.acked_index(&url) == Some(1_024)).await;
+    assert_eq!(
+        (sink.acks.acked_index(&url), broker.stored_ids().len()),
+        (Some(1_024), 1_024)
+    );
+    watch.task.abort();
+}
+
+#[tokio::test]
 async fn extensions_are_filled_in_when_only_v2_or_nats_reads_them() {
     let url = fake_ct(256).await;
     for (static_ct, v2) in [(false, true), (false, false), (true, true), (true, false)] {

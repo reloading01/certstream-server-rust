@@ -136,8 +136,12 @@ impl StateManager {
         }
     }
 
+    /// Where a watcher starts reading: the position a save would write, so one
+    /// started again in this process re-reads what the last one never queued.
     pub fn get_index(&self, log_url: &str) -> Option<u64> {
-        self.states.get(log_url).map(|s| s.current_index)
+        self.states
+            .get(log_url)
+            .map(|s| self.savable_index(log_url, s.current_index))
     }
 
     /// Last persisted tree_size for this log, used by static-CT watchers to
@@ -505,6 +509,8 @@ mod tests {
         manager.update_index(url, 9_000, 9_500);
         manager.save_if_dirty().await;
         assert_eq!(saved(), 101, "record 101 is not stored yet");
+
+        assert_eq!(manager.get_index(url), Some(101), "a watcher starting now has to read it");
 
         acks.record_ack(&key, 101);
         manager.update_index(url, 9_000, 9_500);
