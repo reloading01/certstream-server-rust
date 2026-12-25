@@ -31,6 +31,7 @@ use futures::StreamExt as _;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -688,6 +689,69 @@ async fn a_record_refused_by_a_stopped_publisher_stays_unsettled() {
     }
 }
 
+#[tokio::test]
+async fn a_slow_ack_does_not_limit_the_rate_and_order_is_kept() {
+    let (broker, config) = Broker::start(1 << 20);
+    broker.ack_delay_ms.store(5, SeqCst);
+    let sink = nats::start(&config, CancellationToken::new())
+        .await
+        .unwrap();
+    sink.acks.resume_at(LOG, 0);
+    let started = Instant::now();
+    for i in 0..2_000 {
+        sink.publish(record(i, 100)).await;
+    }
+    assert!(
+        until(Duration::from_secs(20), || sink.acks.acked_index(LOG)
+            == Some(2_000))
+        .await
+    );
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_secs(4),
+        "2000 records with 5 ms acks took {took:?}"
+    );
+    assert_eq!(broker.stored_ids(), ids(0..2_000));
+}
+
+#[tokio::test]
+async fn an_unanswering_broker_is_retried_in_order_without_a_line_per_record() {
+    let seen = observe();
+    let (broker, config) = Broker::start(1 << 20);
+    broker.hold.store(true, SeqCst);
+    let config = NatsConfig {
+        publish_timeout_secs: 1,
+        ..config
+    };
+    let sink = nats::start(&config, CancellationToken::new())
+        .await
+        .unwrap();
+    sink.acks.resume_at(LOG, 0);
+    for i in 0..500 {
+        sink.publish(record(i, 100)).await;
+    }
+    assert!(
+        until(SOON, || seen
+            .lines("WARN")
+            .iter()
+            .filter(|l| l.contains("attempt="))
+            .count()
+            >= 2)
+        .await
+    );
+    assert_eq!(sink.acks.acked_index(LOG), Some(0));
+    broker.hold.store(false, SeqCst);
+    assert!(until(SOON, || sink.acks.acked_index(LOG) == Some(500)).await);
+    assert_eq!(broker.stored_ids(), ids(0..500));
+    let retries = seen
+        .lines("WARN")
+        .iter()
+        .filter(|l| l.contains("attempt="))
+        .count();
+    assert!(retries < 6, "{retries} lines");
+    assert_eq!(seen.counter("certstream_nats_dropped_total"), 0);
+}
+
 /// The same error code as a full stream, from a server that is going down.
 #[tokio::test]
 async fn a_store_error_that_is_not_a_limit_is_retried() {
@@ -704,6 +768,30 @@ async fn a_store_error_that_is_not_a_limit_is_retried() {
     broker.store_closed.store(false, SeqCst);
     assert!(until(SOON, || sink.acks.acked_index(LOG) == Some(10)).await);
     assert_eq!(broker.stored_ids(), ids(0..10));
+}
+
+/// Acknowledgements in flight are lost with the connection; waiting out
+/// `publish_timeout_secs` for them would hold the live stream up as long.
+#[tokio::test]
+async fn records_in_flight_when_the_connection_drops_are_sent_again_on_reconnect() {
+    let (broker, config) = Broker::start(1 << 20);
+    let sink = nats::start(&config, CancellationToken::new())
+        .await
+        .unwrap();
+    sink.acks.resume_at(LOG, 0);
+    broker.hold.store(true, SeqCst);
+    for i in 0..100 {
+        sink.publish(record(i, 100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    broker.hold.store(false, SeqCst);
+    broker.drop_connections();
+    let stored = until(Duration::from_secs(4), || {
+        sink.acks.acked_index(LOG) == Some(100)
+    })
+    .await;
+    assert!(stored, "acked {:?}", sink.acks.acked_index(LOG));
+    assert_eq!(broker.stored_ids(), ids(0..100));
 }
 
 #[tokio::test]
@@ -854,6 +942,43 @@ async fn stream_state(context: &jetstream::Context, stream: &str) -> jetstream::
         .clone()
 }
 
+/// Forwards to `NATS_URL`, holding every byte back `one_way` in each direction.
+async fn delayed(one_way: Duration) -> String {
+    let server = std::env::var("NATS_URL").unwrap().replace("nats://", "");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("nats://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let upstream = tokio::net::TcpStream::connect(&server).await.unwrap();
+            client.set_nodelay(true).unwrap();
+            upstream.set_nodelay(true).unwrap();
+            let (client_read, client_write) = client.into_split();
+            let (server_read, server_write) = upstream.into_split();
+            for (mut from, mut to) in [(client_read, server_write), (server_read, client_write)] {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+                tokio::spawn(async move {
+                    let mut buf = vec![0; 64 * 1024];
+                    while let Ok(n @ 1..) = from.read(&mut buf).await {
+                        let _ = tx.send((Instant::now() + one_way, buf[..n].to_vec()));
+                    }
+                });
+                tokio::spawn(async move {
+                    while let Some((due, bytes)) = rx.recv().await {
+                        // Even a zero sleep costs a timer tick, once per chunk.
+                        if due > Instant::now() {
+                            tokio::time::sleep_until(due.into()).await;
+                        }
+                        if to.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    url
+}
+
 fn real_record(prefix: &str, index: u64) -> Record {
     Record {
         subject: format!("{prefix}.custom.fake-log"),
@@ -977,4 +1102,160 @@ async fn real_interest_stream_with_a_keeping_up_consumer_never_fills() {
         read.lock().len()
     );
     assert_eq!((dropped, read.lock().len()), (0, 20_000));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs NATS_URL"]
+async fn real_publish_rate_by_round_trip() {
+    for rtt_ms in [0u64, 1, 5] {
+        let (context, config) = real("RATE").await;
+        let config = match rtt_ms {
+            0 => config,
+            ms => NatsConfig {
+                url: delayed(Duration::from_micros(ms * 500)).await,
+                ..config
+            },
+        };
+        let probe = jetstream::new(async_nats::connect(&config.url).await.unwrap());
+        let started = Instant::now();
+        for _ in 0..50 {
+            probe.query_account().await.unwrap();
+        }
+        let rtt = started.elapsed().as_secs_f64() * 1e3 / 50.0;
+        let sink = nats::start(&config, CancellationToken::new())
+            .await
+            .unwrap();
+        sink.acks.resume_at(LOG, 0);
+        let feeder = sink.clone();
+        let feed = tokio::spawn(async move {
+            let mut index = 0;
+            while feeder.publish(real_record("rate", index)).await {
+                index += 1;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (started, from) = (Instant::now(), sink.acks.acked_index(LOG).unwrap());
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let stored = sink.acks.acked_index(LOG).unwrap() - from;
+        println!(
+            "added rtt {rtt_ms} ms, measured {rtt:.2} ms: {:.0} records/s",
+            stored as f64 / started.elapsed().as_secs_f64()
+        );
+        feed.abort();
+        context.delete_stream("RATE").await.unwrap();
+    }
+}
+
+/// `NATS_RESTART` is the shell command that restarts the server.
+#[tokio::test]
+#[ignore = "needs NATS_URL and NATS_RESTART"]
+async fn real_broker_restart_loses_and_repeats_nothing() {
+    let restart = std::env::var("NATS_RESTART").expect("NATS_RESTART");
+    let seen = observe();
+    let (context, config) = real("RESTART").await;
+    let sink = nats::start(&config, CancellationToken::new())
+        .await
+        .unwrap();
+    sink.acks.resume_at(LOG, 0);
+    let started = Instant::now();
+    let restarted = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        let at = Instant::now();
+        assert!(
+            std::process::Command::new("sh")
+                .args(["-c", &restart])
+                .status()
+                .unwrap()
+                .success()
+        );
+        at.elapsed()
+    });
+    let mut longest_wait = Duration::ZERO;
+    for i in 0..20_000 {
+        let at = Instant::now();
+        assert!(sink.publish(real_record("restart", i)).await);
+        longest_wait = longest_wait.max(at.elapsed());
+        if i % 20 == 0 {
+            let due = Duration::from_millis(i / 2);
+            tokio::time::sleep(due.saturating_sub(started.elapsed())).await;
+        }
+    }
+    let done = until(Duration::from_secs(60), || {
+        sink.acks.acked_index(LOG) == Some(20_000)
+    })
+    .await;
+    println!(
+        "restart command took {:?}; all acked: {done} after {:?}; longest wait for the queue {longest_wait:?}",
+        restarted.join().unwrap(),
+        started.elapsed()
+    );
+    println!(
+        "{}\n{}",
+        seen.lines("WARN").join("\n"),
+        seen.lines("ERROR").join("\n")
+    );
+    let read = consume(&context, "RESTART").await;
+    until(Duration::from_secs(20), || read.lock().len() >= 20_000).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let read = read.lock().clone();
+    let distinct: HashSet<&String> = read.iter().collect();
+    println!(
+        "in the stream: {} records, {} distinct, in log order: {}",
+        read.len(),
+        distinct.len(),
+        read == ids(0..20_000)
+    );
+    assert_eq!((read.len(), distinct.len()), (20_000, 20_000));
+}
+
+/// Stopped in the middle of a log and started again from the state file, with
+/// the pieces put together and taken down as `main.rs` does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs NATS_URL"]
+async fn real_restart_resumes_at_the_stored_position() {
+    let (context, config) = real("RESUME").await;
+    let (url, tree_size) = growing_ct(12_000, 1_000).await;
+    let path = format!("{}/nats_resume.json", env!("CARGO_TARGET_TMPDIR"));
+    let _ = std::fs::remove_file(&path);
+    let saved = || -> u64 {
+        let state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        state["logs"][&url]["current_index"].as_u64().unwrap()
+    };
+
+    for (from, to) in [(1_000, 6_000), (6_000, 12_000)] {
+        let cancel = CancellationToken::new();
+        let state = StateManager::new(Some(path.clone()), StateRecovery::default()).unwrap();
+        state
+            .clone()
+            .start_periodic_save(Duration::from_millis(200), cancel.clone());
+        let sink = nats::start(&config, cancel.clone()).await.unwrap();
+        state.gate_saves_on_acks(sink.acks.clone());
+        let watch = Watch::start(&url, &state, &sink, StreamConfig::default(), false);
+        for size in (from..=to).step_by(100) {
+            tree_size.store(size, SeqCst);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if to == 12_000 {
+            assert!(until(SOON, || sink.acks.acked_index(&url) == Some(to)).await);
+        }
+        cancel.cancel();
+        watch.task.abort();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        state.save_if_dirty().await;
+        let stored = stream_state(&context, "RESUME").await.messages;
+        println!(
+            "stopped at a head of {to}: stored {stored}, saved position {}",
+            saved()
+        );
+        assert!(saved() > 0 && saved() <= stored);
+    }
+
+    let read = consume(&context, "RESUME").await;
+    until(SOON, || read.lock().len() == 12_000).await;
+    let distinct = read.lock().iter().collect::<HashSet<_>>().len();
+    println!(
+        "in the stream: {} records, {distinct} distinct",
+        read.lock().len()
+    );
+    assert_eq!((read.lock().len(), distinct), (12_000, 12_000));
 }

@@ -35,7 +35,7 @@
 //! gave up on is gone, and cross-log duplicates of one certificate are
 //! published as the separate log records they are.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,8 +45,11 @@ use async_nats::jetstream::{
     context::{PublishError, PublishErrorKind},
     stream::{DiscardPolicy, RetentionPolicy},
 };
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use parking_lot::Mutex;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -248,7 +251,7 @@ impl NatsSink {
     /// queued, which only happens under `on_full: drop`.
     ///
     /// Under `block` this waits for room. That back-pressure is the point: the
-    /// publisher retries the record at the head of the queue until the server
+    /// publisher retries the records at the head of the queue until the server
     /// answers, so a queue that fills is ingest being told to slow down
     /// rather than records being lost.
     pub async fn publish(&self, record: Record) -> bool {
@@ -274,8 +277,24 @@ pub async fn start(
     config: &NatsConfig,
     cancel: CancellationToken,
 ) -> Result<NatsSink, async_nats::Error> {
+    let (connection, connected) = watch::channel(true);
     let client = async_nats::ConnectOptions::new()
         .name(concat!("certstream-server-rust/", env!("CARGO_PKG_VERSION")))
+        .event_callback(move |event| {
+            let up = match event {
+                async_nats::Event::Connected => true,
+                async_nats::Event::Disconnected => false,
+                _ => return std::future::ready(()),
+            };
+            if connection.send_if_modified(|was| std::mem::replace(was, up) != up) {
+                if up {
+                    info!("NATS connection restored");
+                } else {
+                    warn!("NATS connection lost; records wait for it to come back");
+                }
+            }
+            std::future::ready(())
+        })
         .connect(&config.url)
         .await?;
     let context = jetstream::new(client);
@@ -319,14 +338,16 @@ pub async fn start(
     });
     let (reporter, stop) = (Arc::clone(&losses), cancel.clone());
     tokio::spawn(async move { reporter.report(stop).await });
-    spawn_publisher(
+    let publisher = Publisher {
         context,
-        rx,
+        connected,
         subjects,
-        Arc::clone(&losses),
-        config.clone(),
-        cancel,
-    );
+        losses: Arc::clone(&losses),
+        on_full: config.on_full,
+        timeout: Duration::from_secs(config.publish_timeout_secs),
+        window: VecDeque::with_capacity(MAX_IN_FLIGHT),
+    };
+    tokio::spawn(publisher.run(rx, cancel));
 
     Ok(NatsSink {
         tx,
@@ -414,80 +435,151 @@ fn report_stream(info: &jetstream::stream::Info, config: &NatsConfig) {
     }
 }
 
-fn spawn_publisher(
+/// Records sent and not answered yet.
+const MAX_IN_FLIGHT: usize = 256;
+
+type Answer = Result<(), Unstored>;
+
+struct Publisher {
     context: jetstream::Context,
-    mut rx: mpsc::Receiver<Record>,
+    connected: watch::Receiver<bool>,
     subjects: Vec<String>,
     losses: Arc<Losses>,
-    config: NatsConfig,
-    cancel: CancellationToken,
-) {
-    tokio::spawn(async move {
-        let timeout = Duration::from_secs(config.publish_timeout_secs);
+    on_full: NatsOnFull,
+    timeout: Duration,
+    /// Records awaiting an answer, in the order they were queued. Sent one
+    /// after another, so a log's records are stored in log order.
+    window: VecDeque<(Record, BoxFuture<'static, Answer>)>,
+}
+
+impl Publisher {
+    async fn run(mut self, mut rx: mpsc::Receiver<Record>, cancel: CancellationToken) {
+        let mut attempt: u32 = 0;
         loop {
-            let record = tokio::select! {
+            tokio::select! {
+                biased;
                 _ = cancel.cancelled() => break,
-                record = rx.recv() => match record {
-                    Some(r) => r,
-                    None => break,
-                },
-            };
-
-            // Checked here and not left to the server, which would hand the
-            // record to any other stream that listens on the subject.
-            if !captures(&subjects, &record.subject) {
-                let reason = format!("the stream captures {subjects:?}, not {}", record.subject);
-                losses.give_up(&record, reason);
-                continue;
-            }
-
-            let mut attempt: u32 = 0;
-            loop {
-                match store(&context, &record, timeout).await {
-                    Ok(()) => {
-                        losses.acks.record_ack(&record.log_url, record.index);
-                        metrics::counter!("certstream_nats_published_total").increment(1);
-                        break;
+                Ok(()) = self.connected.changed() => {
+                    // The answers in flight went down with the old connection.
+                    if *self.connected.borrow() {
+                        self.resend().await;
                     }
-                    Err(Unstored::Refused(reason)) => {
-                        metrics::counter!("certstream_nats_publish_failures_total").increment(1);
-                        losses.give_up(&record, reason);
-                        break;
-                    }
-                    Err(Unstored::Failed(reason)) => {
-                        metrics::counter!("certstream_nats_publish_failures_total").increment(1);
-                        if cancel.is_cancelled() {
-                            break;
+                }
+                answer = std::future::poll_fn(|cx| self.window[0].1.poll_unpin(cx)),
+                    if !self.window.is_empty() =>
+                {
+                    let reason = match answer {
+                        Err(Unstored::Failed(reason)) if self.on_full == NatsOnFull::Block => reason,
+                        answer => {
+                            if answer.is_ok() {
+                                attempt = 0;
+                            }
+                            if let Some((record, _)) = self.window.pop_front() {
+                                self.settle(&record, answer);
+                            }
+                            continue;
                         }
-                        if config.on_full == NatsOnFull::Drop {
-                            losses.give_up(&record, reason);
-                            break;
-                        }
+                    };
 
-                        // `block` means this record is retried until it is
-                        // stored. The queue behind it fills, and that
-                        // back-pressure reaches ingest — which is the point:
-                        // giving up here would leave a hole no restart can
-                        // see, because the saved position never passes it.
-                        attempt = attempt.saturating_add(1);
-                        let backoff = retry_delay(attempt);
-                        warn!(
-                            msg_id = %record.msg_id,
-                            reason,
-                            attempt,
-                            retry_in_ms = backoff.as_millis() as u64,
-                            "JetStream did not store the record; retrying"
+                    // The queue behind these fills and pushes back on ingest;
+                    // giving up would lose records to a broker that is only away.
+                    metrics::counter!("certstream_nats_publish_failures_total").increment(1);
+                    attempt = attempt.saturating_add(1);
+                    let backoff = retry_delay(attempt);
+                    warn!(
+                        unanswered = self.window.len(),
+                        first_msg_id = %self.window[0].0.msg_id,
+                        reason,
+                        attempt,
+                        retry_in_ms = backoff.as_millis() as u64,
+                        "JetStream did not store the records; retrying"
+                    );
+                    self.window[0].1 = std::future::pending().boxed();
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = self.connected.changed() => {}
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    self.resend().await;
+                }
+                Some(record) = rx.recv(), if self.window.len() < MAX_IN_FLIGHT => {
+                    // Checked here and not left to the server, which would hand
+                    // the record to any other stream that listens on the subject.
+                    if captures(&self.subjects, &record.subject) {
+                        let answer = self.send(&record).await;
+                        self.window.push_back((record, answer));
+                    } else {
+                        let reason = format!(
+                            "the stream captures {:?}, not {}",
+                            self.subjects, record.subject
                         );
-                        tokio::select! {
-                            _ = cancel.cancelled() => break,
-                            _ = tokio::time::sleep(backoff) => {}
-                        }
+                        self.losses.give_up(&record, reason);
                     }
                 }
             }
         }
-        info!(pending = losses.acks.pending(), "NATS publisher stopped");
-    });
+        info!(
+            pending = self.losses.acks.pending(),
+            "NATS publisher stopped"
+        );
+    }
+
+    /// Send every record in the window again, in order, except those whose
+    /// answer has already arrived.
+    async fn resend(&mut self) {
+        for (record, mut answer) in std::mem::take(&mut self.window) {
+            // Unconstrained: a spent task budget reads as "no answer yet".
+            match tokio::task::unconstrained(&mut answer).now_or_never() {
+                None | Some(Err(Unstored::Failed(_))) => {
+                    let answer = self.send(&record).await;
+                    self.window.push_back((record, answer));
+                }
+                Some(answer) => self.settle(&record, answer),
+            }
+        }
+    }
+
+    fn settle(&self, record: &Record, answer: Answer) {
+        match answer {
+            Ok(()) => {
+                self.losses.acks.record_ack(&record.log_url, record.index);
+                metrics::counter!("certstream_nats_published_total").increment(1);
+            }
+            Err(Unstored::Refused(reason) | Unstored::Failed(reason)) => {
+                metrics::counter!("certstream_nats_publish_failures_total").increment(1);
+                self.losses.give_up(record, reason);
+            }
+        }
+    }
+
+    /// Send a record; the future is the server saying it stored it.
+    async fn send(&mut self, record: &Record) -> BoxFuture<'static, Answer> {
+        let deadline = Instant::now() + self.timeout;
+        // The client would keep it and send it after reconnecting, ahead of
+        // the records `resend` starts with.
+        if !*self.connected.borrow() {
+            return async move {
+                tokio::time::sleep_until(deadline).await;
+                Err(Unstored::Failed("not connected".to_string()))
+            }
+            .boxed();
+        }
+        let mut headers = async_nats::HeaderMap::new();
+        // Stable across republishes, so a re-read after a restart is the same
+        // message to the server rather than a second one.
+        headers.insert("Nats-Msg-Id", record.msg_id.as_str());
+        let sent = self
+            .context
+            .publish_with_headers(record.subject.clone(), headers, record.payload.clone())
+            .await;
+        async move {
+            match tokio::time::timeout_at(deadline, sent?.into_future()).await {
+                Ok(answer) => Ok(answer.map(|_| ())?),
+                Err(_) => Err(Unstored::Failed("ack timed out".to_string())),
+            }
+        }
+        .boxed()
+    }
 }
 
 /// Why a record is not in the stream.
@@ -521,28 +613,6 @@ impl From<PublishError> for Unstored {
         } else {
             Self::Failed(reason)
         }
-    }
-}
-
-/// One publish attempt: send, then wait for the server to say it stored it.
-async fn store(
-    context: &jetstream::Context,
-    record: &Record,
-    timeout: Duration,
-) -> Result<(), Unstored> {
-    let mut headers = async_nats::HeaderMap::new();
-    // Stable across republishes, so a re-read after a restart is the same
-    // message to the server rather than a second one.
-    headers.insert("Nats-Msg-Id", record.msg_id.as_str());
-
-    let future = context
-        .publish_with_headers(record.subject.clone(), headers, record.payload.clone())
-        .await?;
-
-    match tokio::time::timeout(timeout, future.into_future()).await {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(e)) => Err(e.into()),
-        Err(_) => Err(Unstored::Failed("ack timed out".to_string())),
     }
 }
 
