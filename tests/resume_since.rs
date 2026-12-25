@@ -23,6 +23,13 @@ use tokio_util::sync::CancellationToken;
 async fn serve(
     resume: Option<Arc<ResumeBuffer>>,
 ) -> (SocketAddr, broadcast::Sender<Arc<PreSerializedMessage>>) {
+    serve_until(resume, CancellationToken::new()).await
+}
+
+async fn serve_until(
+    resume: Option<Arc<ResumeBuffer>>,
+    shutdown: CancellationToken,
+) -> (SocketAddr, broadcast::Sender<Arc<PreSerializedMessage>>) {
     let (tx, _) = broadcast::channel(64);
     let limiter = ConnectionLimiter::new(
         ConnectionLimitConfig {
@@ -33,7 +40,7 @@ async fn serve(
         None,
     );
     let state = Arc::new(AppState {
-        shutdown: CancellationToken::new(),
+        shutdown,
         resume,
         tx: tx.clone(),
         connections: ConnectionCounter::new(),
@@ -58,10 +65,10 @@ async fn serve(
     (addr, tx)
 }
 
-fn lite(text: &'static str) -> Arc<PreSerializedMessage> {
+fn lite(text: impl Into<Utf8Bytes>) -> Arc<PreSerializedMessage> {
     Arc::new(PreSerializedMessage {
         full: Utf8Bytes::from_static(""),
-        lite: Utf8Bytes::from_static(text),
+        lite: text.into(),
         domains_only: Utf8Bytes::from_static(""),
         v2: Utf8Bytes::from_static(""),
         leaf: None,
@@ -137,9 +144,15 @@ async fn since_replays_to_a_client_that_offers_compression() {
     buffer.push(100.0, &Utf8Bytes::from_static("missed"));
     let (addr, _tx) = serve(Some(buffer)).await;
 
-    let mut request = format!("ws://{addr}/?since=100").into_client_request().unwrap();
-    let offer = "permessage-deflate; client_max_window_bits".parse().unwrap();
-    request.headers_mut().insert("sec-websocket-extensions", offer);
+    let mut request = format!("ws://{addr}/?since=100")
+        .into_client_request()
+        .unwrap();
+    let offer = "permessage-deflate; client_max_window_bits"
+        .parse()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("sec-websocket-extensions", offer);
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     let (mut ws, response) = tokio_tungstenite::client_async(request, tcp).await.unwrap();
 
@@ -158,4 +171,82 @@ async fn since_with_a_filter_is_refused() {
         Err(Error::Http(response)) => assert_eq!(response.status(), 400),
         other => panic!("expected a 400, got {other:?}"),
     }
+}
+
+/// Starts with `label`, and is large enough that a few hundred of them do not
+/// fit in the socket buffers of a client that has stopped reading.
+fn large(label: usize) -> Utf8Bytes {
+    format!("{label} {}", "x".repeat(100_000)).into()
+}
+
+fn label(text: &str) -> &str {
+    text.split(' ').next().unwrap()
+}
+
+/// Messages that expire while a slow client is still catching up are lost to
+/// it, and count like any other loss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn messages_that_expire_during_the_replay_count_as_lost() {
+    let buffer = ResumeBuffer::new(1).unwrap();
+    let payload = large(0);
+    (0..1500).for_each(|_| buffer.push(100.0, &payload));
+    let (addr, _tx) = serve(Some(Arc::clone(&buffer))).await;
+    let mut ws = Box::pin(client(addr, "/?since=0").await);
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    (0..1500).for_each(|_| buffer.push(101.0, &payload));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    buffer.push(102.0, &Utf8Bytes::from_static("after the gap"));
+
+    let closed = async { while let Some(Ok(_)) = ws.next().await {} };
+    tokio::time::timeout(Duration::from_secs(5), closed)
+        .await
+        .expect("the client lost over 1000 messages and was not told");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replay_hands_over_to_the_live_feed_without_repeats() {
+    let buffer = ResumeBuffer::new(30).unwrap();
+    (0..300).for_each(|i| buffer.push(100.0, &large(i)));
+    let (addr, tx) = serve(Some(Arc::clone(&buffer))).await;
+    let mut ws = Box::pin(client(addr, "/?since=0").await);
+
+    // Published while the replay waits for the client to read.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for i in 300..600 {
+        buffer.push(101.0, &large(i));
+        let _ = tx.send(lite(large(i)));
+    }
+    for expected in 0..600 {
+        assert_eq!(label(&next_text(&mut ws).await), expected.to_string());
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tx.send(lite("live")).unwrap();
+    assert_eq!(label(&next_text(&mut ws).await), "live");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_does_not_wait_for_the_replay() {
+    let buffer = ResumeBuffer::new(30).unwrap();
+    let payload = large(0);
+    (0..1500).for_each(|_| buffer.push(100.0, &payload));
+    let shutdown = CancellationToken::new();
+    let (addr, _tx) = serve_until(Some(buffer), shutdown.clone()).await;
+    let mut ws = Box::pin(client(addr, "/?since=0").await);
+
+    next_text(&mut ws).await;
+    shutdown.cancel();
+    let mut replayed = 1;
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Close(_))) => break,
+            Some(Ok(Message::Text(_))) => replayed += 1,
+            Some(Ok(_)) => {}
+            other => panic!("expected a close frame, got {other:?}"),
+        }
+    }
+    assert!(
+        replayed < 1500,
+        "the whole buffer was sent before the close"
+    );
 }

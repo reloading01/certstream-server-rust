@@ -31,10 +31,16 @@ struct Entry {
     payload: Utf8Bytes,
 }
 
+/// Most payloads handed out at once. A client that reads slowly keeps its batch
+/// in memory after the buffer has dropped it.
+const BATCH: usize = 64;
+
 /// Payloads to send and the sequence number of the last one, for [`ResumeBuffer::after`].
 pub struct Batch {
     pub payloads: Vec<Utf8Bytes>,
     pub last_seq: Option<u64>,
+    /// Entries that expired between the requested position and this batch.
+    pub expired: u64,
 }
 
 impl ResumeBuffer {
@@ -75,27 +81,36 @@ impl ResumeBuffer {
         }
     }
 
-    fn collect(&self, keep: impl Fn(u64, f64) -> bool) -> Batch {
-        let inner = self.inner.lock();
-        let mut payloads = Vec::new();
-        let mut last_seq = None;
-        for entry in &inner.entries {
-            if keep(entry.seq, entry.seen) {
-                payloads.push(entry.payload.clone());
-                last_seq = Some(entry.seq);
-            }
-        }
-        Batch { payloads, last_seq }
-    }
-
-    /// Payloads with `seen >= since`, in publish order.
+    /// The first batch from the first entry with `seen >= since` on. Later
+    /// entries are included whatever their stamp: `seen` is only roughly
+    /// ordered, and a client that got the first one did not get those.
     pub fn since(&self, since: f64) -> Batch {
-        self.collect(|_, seen| seen >= since)
+        let inner = self.inner.lock();
+        let first = inner.entries.iter().position(|entry| entry.seen >= since);
+        inner.batch(first.unwrap_or(inner.entries.len()))
     }
 
-    /// Payloads published after the one numbered `seq`.
+    /// The batch published after the entry numbered `seq`.
     pub fn after(&self, seq: u64) -> Batch {
-        self.collect(|s, _| s > seq)
+        let inner = self.inner.lock();
+        let first = inner.entries.partition_point(|entry| entry.seq <= seq);
+        let mut batch = inner.batch(first);
+        batch.expired = inner
+            .entries
+            .get(first)
+            .map_or(0, |entry| entry.seq - seq - 1);
+        batch
+    }
+}
+
+impl Inner {
+    fn batch(&self, first: usize) -> Batch {
+        let entries = self.entries.iter().skip(first).take(BATCH);
+        Batch {
+            last_seq: entries.clone().last().map(|entry| entry.seq),
+            payloads: entries.map(|entry| entry.payload.clone()).collect(),
+            expired: 0,
+        }
     }
 }
 
@@ -134,6 +149,20 @@ mod tests {
         assert_eq!(buf.after(batch.last_seq.unwrap()).payloads, vec![text("e")]);
     }
 
+    /// Watchers stamp and publish concurrently, so a message can follow one
+    /// with a later stamp. Whoever got that one has not got this one.
+    #[test]
+    fn since_includes_what_was_published_later_but_stamped_earlier() {
+        let buf = ResumeBuffer::new(10).unwrap();
+        buf.push(100.001, &text("already delivered"));
+        buf.push(100.005, &text("last one delivered"));
+        buf.push(100.003, &text("missed"));
+        assert_eq!(
+            buf.since(100.005).payloads,
+            vec![text("last one delivered"), text("missed")]
+        );
+    }
+
     /// `seen` is wall-clock time. Setting the clock back must not make the
     /// entries stamped before it outlive the window.
     #[test]
@@ -146,6 +175,24 @@ mod tests {
             buf.push_at(now, 400.0 + second as f64, &text("after the step"));
         }
         assert_eq!(buf.since(0.0).payloads.len(), 11);
+    }
+
+    #[test]
+    fn long_replays_come_in_batches_that_report_what_expired() {
+        let start = Instant::now();
+        let buf = ResumeBuffer::new(10).unwrap();
+        for _ in 0..BATCH + 5 {
+            buf.push_at(start, 100.0, &text("old"));
+        }
+        let first = buf.since(0.0);
+        assert_eq!((first.payloads.len(), first.expired), (BATCH, 0));
+
+        let rest = buf.after(first.last_seq.unwrap());
+        assert_eq!((rest.payloads.len(), rest.expired), (5, 0));
+
+        buf.push_at(start + Duration::from_secs(11), 111.0, &text("new"));
+        let rest = buf.after(first.last_seq.unwrap());
+        assert_eq!((rest.payloads, rest.expired), (vec![text("new")], 5));
     }
 
     #[test]

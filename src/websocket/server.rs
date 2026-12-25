@@ -34,6 +34,7 @@ use crate::filter::{Filter, FilterHub};
 use crate::lag_policy::LagWindow;
 use crate::middleware::{AccountLimit, ConnectionGuard, ConnectionLimiter};
 use crate::models::PreSerializedMessage;
+use crate::resume::ResumeBuffer;
 
 static HEARTBEAT_JSON: &str = r#"{"message_type":"heartbeat"}"#;
 
@@ -59,7 +60,7 @@ pub struct AppState {
     /// shutdown waits for the last client to leave.
     pub shutdown: CancellationToken,
     /// Replay buffer behind `/?since=` on the lite stream; `None` when disabled.
-    pub resume: Option<Arc<crate::resume::ResumeBuffer>>,
+    pub resume: Option<Arc<ResumeBuffer>>,
 }
 
 /// `/?since=<seen>`: replay the lite messages a reconnecting client missed.
@@ -264,18 +265,18 @@ fn upgrade_with_resume(
     };
     // The buffer does not know what a filter would have matched, and replayed
     // frames would desynchronise the shared deflate context.
-    let replay = since.zip(state.resume.clone());
+    let resume = since.zip(state.resume.clone());
     // Before the upgrade, so a rejected filter is an HTTP error the client
     // can read rather than an immediately-closed WebSocket.
     let feed = match state.subscribe_filtered(params, ip) {
-        Ok(Subscription::Filtered(_)) if replay.is_some() => {
+        Ok(Subscription::Filtered(_)) if resume.is_some() => {
             return (StatusCode::BAD_REQUEST, "`since` cannot be combined with a filter")
                 .into_response();
         }
         // A filtered stream is a subset of the broadcast, so it cannot share
         // the compressed one.
         Ok(Subscription::Firehose(rx))
-            if replay.is_none()
+            if resume.is_none()
                 && deflate::negotiate(
                     req.headers()
                         .get_all(header::SEC_WEBSOCKET_EXTENSIONS)
@@ -291,14 +292,16 @@ fn upgrade_with_resume(
         }
         Ok(sub) => {
             let (rx, filtered) = sub.into_receiver();
-            Feed::Raw { rx, filtered }
+            // After subscribing, so nothing falls between the buffer and `rx`.
+            let replay = resume.map(|(since, buffer)| {
+                metrics::counter!("certstream_ws_resume_requests").increment(1);
+                Replay::new(buffer, since, ip)
+            });
+            Feed::Raw { rx, filtered, replay }
         }
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
     let compressed = matches!(feed, Feed::Deflate { .. });
-    if replay.is_some() {
-        metrics::counter!("certstream_ws_resume_requests").increment(1);
-    }
 
     let on_upgrade = hyper::upgrade::on(&mut req);
     // `guard` rides into the task rather than being released at the end of
@@ -315,7 +318,7 @@ fn upgrade_with_resume(
         let socket =
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
                 .await;
-        handle_socket(socket, feed, stream_type, state, ip, guard, replay).await;
+        handle_socket(socket, feed, stream_type, state, ip, guard).await;
     });
 
     let mut response = Response::builder()
@@ -364,9 +367,66 @@ enum Feed {
     Raw {
         rx: broadcast::Receiver<Arc<PreSerializedMessage>>,
         filtered: Option<crate::filter::Subscription>,
+        /// Sent before anything is read from `rx`.
+        replay: Option<Replay>,
     },
     /// The shared compressed stream.
     Deflate { seat: deflate::Seat, sync: DeflateSync },
+}
+
+/// Buffered messages still owed to a client that connected with `since`.
+struct Replay {
+    buffer: Arc<ResumeBuffer>,
+    since: f64,
+    pending: std::vec::IntoIter<Utf8Bytes>,
+    last_seq: Option<u64>,
+    replayed: u64,
+    client_ip: IpAddr,
+}
+
+impl Replay {
+    fn new(buffer: Arc<ResumeBuffer>, since: f64, client_ip: IpAddr) -> Self {
+        let batch = buffer.since(since);
+        Self {
+            buffer,
+            since,
+            pending: batch.payloads.into_iter(),
+            last_seq: batch.last_seq,
+            replayed: 0,
+            client_ip,
+        }
+    }
+
+    /// `None` once the buffer holds nothing newer, with `rx` left at the
+    /// message that follows.
+    fn next(&mut self, rx: &mut broadcast::Receiver<Arc<PreSerializedMessage>>) -> Option<Step> {
+        let mut lost = 0;
+        if self.pending.as_slice().is_empty() {
+            let last_seq = self.last_seq?;
+            // Order matters: messages enter the buffer before the channel, so
+            // one published in between is still in the batch or in `rx`.
+            *rx = rx.resubscribe();
+            let batch = self.buffer.after(last_seq);
+            self.last_seq = batch.last_seq;
+            self.pending = batch.payloads.into_iter();
+            lost = batch.expired;
+        }
+        let payload = self.pending.next()?;
+        self.replayed += 1;
+        Some(Step { send: Some(Message::Text(payload)), lost, closed: false })
+    }
+}
+
+impl Drop for Replay {
+    fn drop(&mut self) {
+        metrics::counter!("certstream_ws_resume_replayed").increment(self.replayed);
+        info!(
+            ip = %self.client_ip,
+            since = self.since,
+            replayed = self.replayed,
+            "resumed lite stream"
+        );
+    }
 }
 
 /// Whether a connection can decode the next compressed message. Only a
@@ -390,6 +450,14 @@ struct Step {
 impl Feed {
     /// Cancel-safe: the only await is the channel receive.
     async fn next(&mut self, stream_type: StreamType) -> Step {
+        if let Self::Raw { rx, replay, .. } = self
+            && let Some(resuming) = replay
+        {
+            if let Some(step) = resuming.next(rx) {
+                return step;
+            }
+            *replay = None;
+        }
         // Before waiting: the next match of a filter can be hours away.
         let lost = match self {
             Self::Raw { filtered: Some(sub), .. } => sub.upstream_gap.take(),
@@ -453,7 +521,6 @@ async fn handle_socket(
     state: Arc<AppState>,
     client_ip: IpAddr,
     _slot: ConnectionGuard,
-    replay: Option<(f64, Arc<crate::resume::ResumeBuffer>)>,
 ) {
     let (mut sender, mut receiver) = socket.split();
 
@@ -495,29 +562,6 @@ async fn handle_socket(
     // upper bound: any healthy client drains tens of KB in <1 s.
     const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
     let mut lag_window = LagWindow::new(std::time::Instant::now());
-
-    // The subscription already exists, so nothing published from here on is
-    // missed: send the buffer in batches until it has nothing newer, then go
-    // live. Whatever the channel dropped meanwhile was in those batches.
-    let mut replayed_lag_pending = false;
-    if let Some((since, buffer)) = replay {
-        let mut batch = buffer.since(since);
-        let mut replayed = 0u64;
-        'replay: while let Some(last) = batch.last_seq {
-            for payload in batch.payloads {
-                // A dead socket fails again on the loop's first send, which
-                // then takes the normal disconnect path.
-                if !send_with_deadline(&mut sender, Message::Text(payload), WRITE_TIMEOUT).await {
-                    break 'replay;
-                }
-                replayed += 1;
-            }
-            batch = buffer.after(last);
-        }
-        metrics::counter!("certstream_ws_resume_replayed").increment(replayed);
-        info!(ip = %client_ip, since, replayed, "resumed lite stream");
-        replayed_lag_pending = true;
-    }
 
     // Helper: send with timeout. Returns false on send error OR timeout,
     // which the caller uses to break the loop.
@@ -597,12 +641,7 @@ async fn handle_socket(
                 }
             }
 
-            mut step = feed.next(stream_type) => {
-                // Lag reported on the first receive after a replay is the
-                // backlog the replay already covered.
-                if std::mem::take(&mut replayed_lag_pending) && step.lost > 0 {
-                    step.lost = 0;
-                }
+            step = feed.next(stream_type) => {
                 if step.lost > 0 {
                     debug!(lagged = step.lost, ip = %client_ip, "client lagged, skipping messages");
                     metrics::counter!("certstream_ws_messages_lagged").increment(step.lost);
