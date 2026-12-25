@@ -1,5 +1,6 @@
 //! The JetStream output: real `nats::start` and real watchers, against a small
-//! broker mock.
+//! broker mock in the normal suite and against a real nats-server in the
+//! `#[ignore]`d tests, which read its address from `NATS_URL`.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -8,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
+use async_nats::jetstream;
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -25,6 +27,7 @@ use certstream_server_rust::filter::FilterHub;
 use certstream_server_rust::models::PreSerializedMessage;
 use certstream_server_rust::nats::{self, NatsSink, Record};
 use certstream_server_rust::state::StateManager;
+use futures::StreamExt as _;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -472,6 +475,134 @@ fn record(index: u64, payload: usize) -> Record {
     }
 }
 
+fn ids(range: std::ops::Range<u64>) -> Vec<String> {
+    range.map(|i| format!("log:{i}")).collect()
+}
+
+#[tokio::test]
+async fn records_are_published_under_the_configured_prefix() {
+    let url = fake_ct(512).await;
+    for (static_ct, subject) in [
+        (false, "ct.custom.fake-log"),
+        (true, "ct.static-ct.fake-log"),
+    ] {
+        let (broker, config) = Broker::start(1 << 20);
+        let config = NatsConfig {
+            subject_prefix: "ct".into(),
+            queue_depth: 50,
+            ..config
+        };
+        let sink = nats::start(&config, CancellationToken::new())
+            .await
+            .unwrap();
+        let state = state_from_zero(&url, 512, &sink);
+        let watch = Watch::start(&url, &state, &sink, StreamConfig::default(), static_ct);
+        until(SOON, || sink.acks.acked_index(&url) == Some(512)).await;
+        let subjects: HashSet<String> = broker.stored.lock().iter().map(|s| s.1.clone()).collect();
+        assert_eq!(
+            (broker.stored_ids().len(), subjects),
+            (512, HashSet::from([subject.to_string()]))
+        );
+        watch.task.abort();
+    }
+}
+
+/// A stream made while records still went to `certstream.>` whatever the prefix said.
+#[tokio::test]
+async fn a_stream_that_only_captures_the_default_prefix_keeps_receiving() {
+    let seen = observe();
+    let (broker, config) = Broker::start(1 << 20);
+    broker.add_stream("CERTSTREAM", json!({}));
+    let url = fake_ct(128).await;
+    let config = NatsConfig {
+        subject_prefix: "ct".into(),
+        ..config
+    };
+    let sink = nats::start(&config, CancellationToken::new())
+        .await
+        .unwrap();
+    let state = state_from_zero(&url, 128, &sink);
+    let watch = Watch::start(&url, &state, &sink, StreamConfig::default(), false);
+    assert!(until(SOON, || sink.acks.acked_index(&url) == Some(128)).await);
+    assert_eq!(broker.stored_ids().len(), 128);
+    assert_eq!(broker.stored.lock()[0].1, "certstream.custom.fake-log");
+    let warnings = seen.lines("WARN");
+    assert!(warnings.iter().any(|l| l.contains("ct.>")), "{warnings:?}");
+    watch.task.abort();
+}
+
+#[tokio::test]
+async fn a_stream_that_does_not_capture_the_subjects_costs_the_records_not_the_feed() {
+    let seen = observe();
+    let (broker, config) = Broker::start(1 << 20);
+    broker.add_stream("CERTSTREAM", json!({"subjects": ["orders.>"]}));
+    // Somebody else's stream: nothing may land here either.
+    broker.add_stream("OTHER", json!({"subjects": ["ct.>"]}));
+    let url = fake_ct(512).await;
+    let config = NatsConfig {
+        subject_prefix: "ct".into(),
+        queue_depth: 50,
+        ..config
+    };
+    let sink = nats::start(&config, CancellationToken::new())
+        .await
+        .unwrap();
+    let state = state_from_zero(&url, 512, &sink);
+    let mut watch = Watch::start(&url, &state, &sink, StreamConfig::default(), false);
+    until(SOON, || sink.acks.acked_index(&url) == Some(512)).await;
+    assert_eq!((watch.live(), broker.stored_ids().len()), (512, 0));
+    assert_eq!(sink.acks.acked_index(&url), Some(512));
+    assert_eq!(seen.counter("certstream_nats_dropped_total"), 512);
+    let errors = seen.lines("ERROR");
+    assert!(errors.iter().any(|l| l.contains("orders.>")), "{errors:?}");
+    watch.task.abort();
+}
+
+#[tokio::test]
+async fn an_existing_stream_is_reported_with_its_own_settings() {
+    let seen = observe();
+    let (broker, config) = Broker::start(1 << 20);
+    let existing = json!({"discard": "old", "retention": "limits", "max_bytes": 1_000_000,
+        "duplicate_window": 120_000_000_000u64});
+    broker.add_stream("CERTSTREAM", existing);
+    let before = broker.streams.lock()["CERTSTREAM"].clone();
+    nats::start(&config, CancellationToken::new())
+        .await
+        .unwrap();
+
+    let enabled = seen.lines("INFO").join("\n");
+    assert!(enabled.contains("max_bytes=1000000"), "{enabled}");
+    assert!(enabled.contains("duplicate_window_secs=120"), "{enabled}");
+    let warnings = seen.lines("WARN").join("\n");
+    for setting in ["max_bytes", "duplicate_window_secs", "discard", "retention"] {
+        assert!(warnings.contains(setting), "{setting} not in {warnings}");
+    }
+    assert_eq!(
+        broker.streams.lock()["CERTSTREAM"],
+        before,
+        "somebody else's stream was changed"
+    );
+}
+
+#[tokio::test]
+async fn a_new_stream_keeps_its_records_and_refuses_when_full() {
+    let seen = observe();
+    let (broker, config) = Broker::start(1 << 20);
+    nats::start(&config, CancellationToken::new())
+        .await
+        .unwrap();
+    let created = broker.streams.lock()["CERTSTREAM"].clone();
+    assert_eq!(
+        (&created["retention"], &created["discard"]),
+        (&json!("limits"), &json!("new"))
+    );
+    let warnings = seen.lines("WARN");
+    assert!(
+        warnings.len() == 1 && warnings[0].contains("once the stream is full"),
+        "{warnings:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_record_dropped_from_a_full_queue_does_not_pin_the_position() {
     let seen = observe();
@@ -586,4 +717,113 @@ async fn extensions_are_filled_in_when_only_v2_or_nats_reads_them() {
         }
         watch.task.abort();
     }
+}
+
+/// A stream of its own on the server at `NATS_URL`.
+async fn real(name: &str) -> (jetstream::Context, NatsConfig) {
+    let url = std::env::var("NATS_URL").expect("NATS_URL names a nats-server started with -js");
+    let context = jetstream::new(async_nats::connect(&url).await.unwrap());
+    let _ = context.delete_stream(name).await;
+    let config = NatsConfig {
+        enabled: true,
+        url,
+        stream: name.into(),
+        subject_prefix: name.to_lowercase(),
+        ..NatsConfig::default()
+    };
+    (context, config)
+}
+
+/// Create a durable consumer and acknowledge everything it is sent; returns
+/// the ids in delivery order.
+async fn consume(context: &jetstream::Context, stream: &str) -> Arc<Mutex<Vec<String>>> {
+    let durable = jetstream::consumer::pull::Config {
+        durable_name: Some("reader".into()),
+        max_ack_pending: 10_000,
+        ..Default::default()
+    };
+    let consumer = context
+        .create_consumer_on_stream(durable, stream)
+        .await
+        .unwrap();
+    let mut messages = consumer.messages().await.unwrap();
+    let ids: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = Arc::clone(&ids);
+    tokio::spawn(async move {
+        while let Some(message) = messages.next().await {
+            let Ok(message) = message else { continue };
+            let id = message
+                .headers
+                .as_ref()
+                .unwrap()
+                .get("Nats-Msg-Id")
+                .unwrap();
+            seen.lock().push(id.to_string());
+            let _ = message.ack().await;
+        }
+    });
+    ids
+}
+
+async fn stream_state(context: &jetstream::Context, stream: &str) -> jetstream::stream::State {
+    context
+        .get_stream(stream)
+        .await
+        .unwrap()
+        .cached_info()
+        .state
+        .clone()
+}
+
+fn real_record(prefix: &str, index: u64) -> Record {
+    Record {
+        subject: format!("{prefix}.custom.fake-log"),
+        ..record(index, 1_800)
+    }
+}
+
+/// The server is often started before anything reads the stream; what is
+/// published until then has to be there for the first consumer.
+#[tokio::test]
+#[ignore = "needs NATS_URL"]
+async fn real_records_published_before_the_first_consumer_reach_it() {
+    let (context, config) = real("EARLY").await;
+    let sink = nats::start(&config, CancellationToken::new())
+        .await
+        .unwrap();
+    sink.acks.resume_at(LOG, 0);
+    for i in 0..1_000 {
+        sink.publish(real_record("early", i)).await;
+    }
+    assert!(until(SOON, || sink.acks.acked_index(LOG) == Some(1_000)).await);
+    let read = consume(&context, "EARLY").await;
+    until(Duration::from_secs(5), || read.lock().len() == 1_000).await;
+    println!(
+        "published 1000 without a consumer, the first consumer read {}",
+        read.lock().len()
+    );
+    assert!(
+        *read.lock() == ids(0..1_000),
+        "records are missing or out of order"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs NATS_URL"]
+async fn real_custom_prefix_is_stored() {
+    let (context, config) = real("PREFIX").await;
+    let url = fake_ct(1_024).await;
+    let sink = nats::start(&config, CancellationToken::new())
+        .await
+        .unwrap();
+    let state = state_from_zero(&url, 1_024, &sink);
+    let mut watch = Watch::start(&url, &state, &sink, StreamConfig::default(), false);
+    until(SOON, || sink.acks.acked_index(&url) == Some(1_024)).await;
+    let stored = stream_state(&context, "PREFIX").await.messages;
+    println!(
+        "stored {stored}, live {}, acked {:?}",
+        watch.live(),
+        sink.acks.acked_index(&url)
+    );
+    assert_eq!(stored, 1_024);
 }

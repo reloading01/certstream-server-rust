@@ -338,13 +338,9 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
     let log_name = log.description.clone();
     let source_id = super::normalize::source_id(log.log_id.as_deref(), &base_url);
     let log_id_label = log.log_id.clone().unwrap_or_default();
-    let nats_subject = nats.as_ref().map(|_| {
-        format!(
-            "certstream.{}.{}",
-            crate::ct::static_ct::subject_token(&log.operator),
-            crate::ct::static_ct::subject_token(&log.description)
-        )
-    });
+    let nats_subject = nats
+        .as_ref()
+        .map(|sink| sink.subject(&log.operator, &log.description));
     let log_id_for_msgs: Arc<str> = Arc::from(
         log.log_id
             .as_deref()

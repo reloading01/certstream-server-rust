@@ -996,13 +996,9 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
     // subscribe to one of either instead of the whole feed; the message id
     // prefix is the log's identity, so a re-read after a restart republishes
     // under the same id and is deduplicated by the server.
-    let nats_subject = nats.as_ref().map(|_| {
-        format!(
-            "certstream.{}.{}",
-            subject_token(&log.operator),
-            subject_token(&log.description)
-        )
-    });
+    let nats_subject = nats
+        .as_ref()
+        .map(|sink| sink.subject(&log.operator, &log.description));
     let log_id_for_msgs: Arc<str> = Arc::from(
         log.log_id
             .as_deref()

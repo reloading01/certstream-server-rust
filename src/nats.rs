@@ -35,13 +35,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_nats::jetstream::{self, stream::DiscardPolicy};
+use async_nats::jetstream::{
+    self,
+    stream::{DiscardPolicy, RetentionPolicy},
+};
 use parking_lot::Mutex;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::config::{NatsConfig, NatsOnFull};
+use crate::ct::static_ct::subject_token;
 
 /// One record on its way to JetStream.
 pub struct Record {
@@ -218,11 +222,22 @@ impl Losses {
 pub struct NatsSink {
     tx: mpsc::Sender<Record>,
     on_full: NatsOnFull,
+    subject_prefix: Arc<str>,
     losses: Arc<Losses>,
     pub acks: Arc<AckTracker>,
 }
 
 impl NatsSink {
+    /// `<prefix>.<operator>.<log>`, the subject one log's records go to.
+    pub fn subject(&self, operator: &str, log: &str) -> String {
+        format!(
+            "{}.{}.{}",
+            self.subject_prefix,
+            subject_token(operator),
+            subject_token(log)
+        )
+    }
+
     /// Queue a record. Returns false when the record was dropped rather than
     /// queued, which only happens under `on_full: drop`.
     ///
@@ -271,14 +286,21 @@ pub async fn start(
     };
     let stream = context.get_or_create_stream(stream_config).await?;
     let info = stream.cached_info();
-    info!(
-        stream = %config.stream,
-        subject = %format!("{}.>", config.subject_prefix),
-        max_bytes = config.max_bytes,
-        duplicate_window_secs = config.duplicate_window_secs,
-        messages = info.state.messages,
-        "NATS JetStream output enabled"
-    );
+    report_stream(info, config);
+
+    let subjects = info.config.subjects.clone();
+    let covers = |prefix: &str| captures(&subjects, &format!("{prefix}.*.*"));
+    let subject_prefix = if !covers(&config.subject_prefix) && covers(FORMER_PREFIX) {
+        warn!(
+            stream = %config.stream,
+            ?subjects,
+            "records go to {FORMER_PREFIX}.> because the stream does not capture {0}.>; add {0}.> to its subjects and restart to move them",
+            config.subject_prefix
+        );
+        FORMER_PREFIX
+    } else {
+        config.subject_prefix.as_str()
+    };
 
     let (tx, rx) = mpsc::channel(config.queue_depth);
     // Zero is a real answer here, so it has to show before the first loss.
@@ -294,6 +316,7 @@ pub async fn start(
     spawn_publisher(
         context,
         rx,
+        subjects,
         Arc::clone(&losses),
         config.clone(),
         cancel,
@@ -302,14 +325,93 @@ pub async fn start(
     Ok(NatsSink {
         tx,
         on_full: config.on_full,
+        subject_prefix: Arc::from(subject_prefix),
         losses,
         acks,
     })
 }
 
+/// Where records went before `subject_prefix` was honoured. A stream that
+/// captures only this keeps receiving them.
+const FORMER_PREFIX: &str = "certstream";
+
+/// Whether a stream with these subjects stores what is published to `subject`.
+/// A `*` in `subject` stands for any token, so only a wildcard captures it.
+fn captures(subjects: &[String], subject: &str) -> bool {
+    subjects.iter().any(|pattern| {
+        let mut tokens = subject.split('.');
+        for token in pattern.split('.') {
+            match (token, tokens.next()) {
+                (">", Some(_)) => return true,
+                ("*", Some(_)) => {}
+                (literal, Some(token)) if literal == token => {}
+                _ => return false,
+            }
+        }
+        tokens.next().is_none()
+    })
+}
+
+/// Log what the stream is really set to. One that already existed keeps its
+/// own settings, whatever the config says.
+fn report_stream(info: &jetstream::stream::Info, config: &NatsConfig) {
+    let actual = &info.config;
+    let duplicate_window_secs = actual.duplicate_window.as_secs();
+    info!(
+        stream = %actual.name,
+        subjects = ?actual.subjects,
+        max_bytes = actual.max_bytes,
+        duplicate_window_secs,
+        discard = ?actual.discard,
+        retention = ?actual.retention,
+        messages = info.state.messages,
+        consumers = info.state.consumer_count,
+        "NATS JetStream output enabled"
+    );
+
+    let mut differences = Vec::new();
+    // The server reports "no limit" as -1 however it was asked for.
+    if actual.max_bytes != config.max_bytes && (actual.max_bytes > 0 || config.max_bytes > 0) {
+        differences.push(format!(
+            "max_bytes is {}, not {}",
+            actual.max_bytes, config.max_bytes
+        ));
+    }
+    if duplicate_window_secs != config.duplicate_window_secs {
+        differences.push(format!(
+            "duplicate_window_secs is {duplicate_window_secs}, not {}",
+            config.duplicate_window_secs
+        ));
+    }
+    if actual.discard == DiscardPolicy::Old {
+        differences
+            .push("discard is old, so a full stream deletes records nobody has read".to_string());
+    }
+    if !differences.is_empty() {
+        warn!(
+            stream = %actual.name,
+            "the stream keeps the settings it was created with: {}",
+            differences.join("; ")
+        );
+    }
+    if actual.retention == RetentionPolicy::Limits && actual.max_age.is_zero() {
+        warn!(
+            stream = %actual.name,
+            "retention is limits: acknowledged records stay, and once the stream is full new ones are lost"
+        );
+    }
+    if actual.retention != RetentionPolicy::Limits && info.state.consumer_count == 0 {
+        warn!(
+            stream = %actual.name,
+            "the stream has no consumer; records published before one is created are not kept"
+        );
+    }
+}
+
 fn spawn_publisher(
     context: jetstream::Context,
     mut rx: mpsc::Receiver<Record>,
+    subjects: Vec<String>,
     losses: Arc<Losses>,
     config: NatsConfig,
     cancel: CancellationToken,
@@ -324,6 +426,14 @@ fn spawn_publisher(
                     None => break,
                 },
             };
+
+            // Checked here and not left to the server, which would hand the
+            // record to any other stream that listens on the subject.
+            if !captures(&subjects, &record.subject) {
+                let reason = format!("the stream captures {subjects:?}, not {}", record.subject);
+                losses.give_up(&record, reason);
+                continue;
+            }
 
             let mut attempt: u32 = 0;
             loop {
