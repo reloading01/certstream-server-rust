@@ -202,7 +202,15 @@ impl RateLimiter {
         }
     }
 
+    /// Forgets clients idle for `max_age`, or for as long as one of their limits
+    /// takes to run out if that is longer.
     pub fn cleanup_stale(&self, max_age: Duration) {
+        let config = self.get_config();
+        let refill = Duration::try_from_secs_f64(config.max_tokens / config.refill_rate);
+        let max_age = max_age
+            .max(Duration::from_secs(config.window_seconds))
+            .max(Duration::from_secs(config.burst_window_seconds))
+            .max(refill.unwrap_or_default());
         // Deliberately not a `retain` closure taking `v.lock()` under the
         // shard write lock: that makes every request for an unrelated IP in
         // the same shard wait while one stale entry's inner mutex is
@@ -210,7 +218,9 @@ impl RateLimiter {
         // (only checks `last_refill` under inner lock, then releases), then
         // remove them one-by-one. Each remove takes the shard write lock
         // briefly, no nested inner-mutex hold.
-        let cutoff = Instant::now() - max_age;
+        let Some(cutoff) = Instant::now().checked_sub(max_age) else {
+            return;
+        };
         let to_remove: Vec<IpAddr> = self
             .clients
             .iter()
@@ -353,7 +363,13 @@ mod tests {
 
     #[test]
     fn test_cleanup_stale_removes_old_entries() {
-        let limiter = RateLimiter::new(test_config(true), None);
+        let config = RateLimitConfig {
+            window_seconds: 0,
+            burst_window_seconds: 0,
+            refill_rate: 1e12,
+            ..test_config(true)
+        };
+        let limiter = RateLimiter::new(config, None);
         let addr = ip(40);
 
         let _ = limiter.check(addr);
@@ -361,6 +377,30 @@ mod tests {
 
         limiter.cleanup_stale(Duration::from_secs(0));
         assert!(!limiter.clients.contains_key(&addr));
+    }
+
+    #[test]
+    fn cleanup_keeps_a_client_whose_limits_are_still_running() {
+        let used_up = |config: RateLimitConfig| {
+            let limiter = RateLimiter::new(config, None);
+            while matches!(limiter.check(ip(42)), RateLimitResult::Allowed) {}
+            limiter.cleanup_stale(Duration::ZERO);
+            limiter.check(ip(42))
+        };
+        let open_window = RateLimitConfig {
+            window_seconds: 3600,
+            window_max_requests: 3,
+            ..test_config(true)
+        };
+        assert!(matches!(used_up(open_window), RateLimitResult::Rejected { .. }));
+        let slow_refill = RateLimitConfig {
+            refill_rate: 0.001,
+            window_seconds: 0,
+            burst: 0.0,
+            burst_window_seconds: 0,
+            ..test_config(true)
+        };
+        assert!(matches!(used_up(slow_refill), RateLimitResult::Rejected { .. }));
     }
 
     #[test]
