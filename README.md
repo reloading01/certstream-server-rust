@@ -16,7 +16,7 @@ Key features:
 
 - WebSocket and SSE streaming
 - Full, lite, and domains-only streams
-- Chrome- and Apple-trusted CT log discovery
+- Chrome-trusted CT log discovery
 - Static-CT checkpoint and tile support
 - Cross-log certificate deduplication
 - Persistent CT log positions across restarts
@@ -27,7 +27,7 @@ Key features:
 - Prometheus metrics and health endpoints
 - Optional REST API with certificate lookup
 - Pre-serialized broadcast payloads and SIMD JSON
-- Single binary with no runtime dependencies
+- Single static binary; it only needs the system CA certificates
 
 ## Documentation
 
@@ -45,11 +45,15 @@ curl -fsSL https://raw.githubusercontent.com/reloading01/certstream-server-rust/
 brew install reloading01/tap/certstream-server-rust
 
 # Cargo
-cargo install certstream-server-rust
+cargo install --locked certstream-server-rust
 
-# Docker
-docker run -d -p 8080:8080 ghcr.io/reloading01/certstream-server-rust:latest
+# Docker; the volume keeps the CT log position when the container is recreated
+docker run -d -p 8080:8080 -v certstream-state:/var/lib/certstream \
+  -e CERTSTREAM_CT_LOG_STATE_FILE=/var/lib/certstream/state.json \
+  ghcr.io/reloading01/certstream-server-rust:latest
 ```
+
+The amd64 image needs a CPU with AVX2 and BMI2 (x86-64-v3). On older CPUs and VMs that hide them, use a prebuilt binary, which has no such requirement.
 
 Signed apt and rpm repositories, Docker Compose, and installer options are covered in the [self-hosting docs](https://certstream.dev/docs.html#run-your-own-instance).
 
@@ -65,7 +69,7 @@ All settings are optional. Environment variables override YAML values, and YAML 
 | `CERTSTREAM_SSE_ENABLED` | `false` | Enable SSE |
 | `CERTSTREAM_API_ENABLED` | `false` | Enable the REST API |
 | `CERTSTREAM_AUTH_ENABLED` | `false` | Require bearer tokens (`CERTSTREAM_AUTH_TOKENS`) |
-| `CERTSTREAM_CONNECTION_LIMIT_ENABLED` | `false` | Enable global and per-IP connection limits |
+| `CERTSTREAM_CONNECTION_LIMIT_ENABLED` | `false` | Enable the global connection limit; set `CERTSTREAM_CONNECTION_LIMIT_PER_IP_LIMIT` as well for a per-IP one |
 | `CERTSTREAM_CT_LOG_STATE_FILE` | `certstream_state.json` | CT log position file |
 
 ## Endpoints
