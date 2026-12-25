@@ -118,13 +118,18 @@ impl TrustedProxies {
 
 /// Replaces the connection's peer address with the client address behind a
 /// trusted proxy, so everything downstream that reads `ConnectInfo` limits and
-/// logs the real client without knowing about proxies.
+/// logs the real client without knowing about proxies. Account headers from any
+/// other peer are dropped, since only a proxy may attach them.
 pub async fn resolve_client_ip(
     State(trusted): State<Arc<TrustedProxies>>,
     mut req: Request,
     next: Next,
 ) -> Response {
     if let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<SocketAddr>>().copied() {
+        if !trusted.contains(peer.ip()) {
+            req.headers_mut().remove(AccountLimit::ACCOUNT_HEADER);
+            req.headers_mut().remove(AccountLimit::MAX_HEADER);
+        }
         let ip = trusted.client_ip(peer.ip(), req.headers());
         if ip != peer.ip() {
             req.extensions_mut()
@@ -805,6 +810,35 @@ mod tests {
         let p = proxies(&["10.0.0.0/8"]);
         let h = headers(&[("x-forwarded-for", "203.0.113.9")]);
         assert_eq!(p.client_ip(ip("::ffff:10.0.0.1"), &h), ip("203.0.113.9"));
+    }
+
+    #[tokio::test]
+    async fn account_headers_are_believed_only_from_a_listed_proxy() {
+        use axum::{routing::get, Router};
+        use tower::ServiceExt;
+
+        let app = Router::new()
+            .route(
+                "/",
+                get(|headers: HeaderMap| async move {
+                    AccountLimit::from_headers(&headers).map_or(StatusCode::NO_CONTENT, |_| StatusCode::OK)
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::new(proxies(&["10.0.0.0/8"])),
+                resolve_client_ip,
+            ));
+        for (peer, expected) in [("10.0.0.1", StatusCode::OK), ("198.51.100.7", StatusCode::NO_CONTENT)] {
+            let mut req = axum::http::Request::builder()
+                .uri("/")
+                .header(AccountLimit::ACCOUNT_HEADER, "victim")
+                .header(AccountLimit::MAX_HEADER, "1000")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(ip(peer), 4000)));
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), expected, "{peer}");
+        }
     }
 
     #[test]
