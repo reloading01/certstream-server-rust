@@ -238,6 +238,53 @@ fn environment_values_are_understood_or_reported() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn misspelled_settings_are_reported() {
+    let dir = empty_dir("unknown-keys");
+    let config = dir.join("config.yaml");
+    for (yaml, key) in [
+        ("conection_limit: {enabled: true}\n", "conection_limit"),
+        ("auth: {enable: true, tokens: [s3cret]}\n", "auth.enable"),
+        (
+            "static_logs:\n  - {name: A, url: 'https://a.example', opertor: x}\n",
+            "static_logs[0].opertor",
+        ),
+        // A removed key stays a warning, so an old file keeps working.
+        ("ct_logs_url: 'https://example.com'\n", "ct_logs_url"),
+    ] {
+        std::fs::write(&config, yaml).unwrap();
+        let (code, text) = validate(&dir, &[]);
+        assert_eq!(code, Some(0), "{yaml}: {text}");
+        assert!(text.contains(&format!("WARNING: {key}: ")), "{yaml}: {text}");
+    }
+
+    std::fs::write(&config, "rate_limit: {free_burst: 3}\nauth: {tokens: []}\n").unwrap();
+    let (_, text) = validate(&dir, &[]);
+    assert!(!text.contains("WARNING"), "known keys and aliases must be silent: {text}");
+
+    let (code, text) = validate(&dir, &[("CERTSTREAM_AUTH_ENABLE", "true")]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("WARNING: CERTSTREAM_AUTH_ENABLE: "), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_unknown_argument_is_reported() {
+    let dir = empty_dir("unknown-args");
+    for args in [
+        &["--config", "secure.yaml", "--validate-config"][..],
+        &["--validate-config", "--dryrun"][..],
+    ] {
+        let out = server(&dir).args(args).output().expect("spawn");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {stderr}");
+        for arg in args.iter().filter(|arg| **arg != "--validate-config") {
+            assert!(stderr.contains(&format!("WARNING: {arg}: ")), "{args:?}: {stderr}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `ct_log.state_recovery: fail` must refuse to start on a state file it
 /// cannot parse, rather than silently re-reading every log from the head.
 #[test]

@@ -34,7 +34,7 @@ use tracing_subscriber::EnvFilter;
 
 use api::{ApiState, CertificateCache, LogTracker, ServerStats};
 use cli::{CliArgs, DEFAULT_USER_AGENT, VERSION};
-use config::{Config, CtLogConfig};
+use config::{Config, ConfigValidationError, CtLogConfig};
 use ct::{fetch_log_list, WatcherContext};
 use dedup::DedupFilter;
 use health::{deep_health, example_json, health, HealthState};
@@ -149,7 +149,13 @@ async fn main() {
         return;
     }
 
-    let config = Config::load();
+    let mut config = Config::load();
+    for arg in cli_args.unknown {
+        config.load_warnings.push(ConfigValidationError {
+            field: arg,
+            message: "unknown argument, ignored".to_string(),
+        });
+    }
 
     if cli_args.validate_config {
         print_config_validation(&config);

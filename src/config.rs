@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use serde_yaml::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
@@ -89,6 +90,19 @@ impl EnvOverrides {
             message: message.to_string(),
         });
     }
+
+    /// Call after every setting has been read.
+    fn warn_unknown(&mut self) {
+        let unknown: Vec<String> = self
+            .vars
+            .keys()
+            .filter(|name| !self.read.contains(name.as_str()))
+            .cloned()
+            .collect();
+        for name in unknown {
+            self.warn(&name, "unknown variable, ignored");
+        }
+    }
 }
 
 fn parse_host(raw: &str) -> Option<IpAddr> {
@@ -96,6 +110,85 @@ fn parse_host(raw: &str) -> Option<IpAddr> {
         return Some(Ipv4Addr::LOCALHOST.into());
     }
     raw.parse().ok()
+}
+
+/// The YAML keys `T` accepts, aliases included, as its derived `Deserialize`
+/// declares them.
+fn known_keys<'de, T: Deserialize<'de>>() -> &'static [&'static str] {
+    struct KeyProbe<'a>(&'a mut &'static [&'static str]);
+
+    impl<'de> serde::Deserializer<'de> for KeyProbe<'_> {
+        type Error = serde::de::value::Error;
+
+        fn deserialize_struct<V: serde::de::Visitor<'de>>(
+            self,
+            _name: &'static str,
+            fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            *self.0 = fields;
+            self.deserialize_any(visitor)
+        }
+
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            _visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom("only the field names are wanted"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes
+            byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map enum identifier ignored_any
+        }
+    }
+
+    let mut keys: &'static [&'static str] = &[];
+    let _ = T::deserialize(KeyProbe(&mut keys));
+    keys
+}
+
+/// Paths of the keys in a config file that no setting reads.
+pub fn unknown_yaml_keys(content: &str) -> Vec<String> {
+    fn check(section: &Value, path: &str, known: &[&str], unknown: &mut Vec<String>) {
+        for key in section.as_mapping().into_iter().flat_map(|m| m.keys()) {
+            let name = key.as_str().unwrap_or("(not a string)");
+            if !known.contains(&name) {
+                unknown.push(format!("{path}{name}"));
+            }
+        }
+    }
+
+    let doc: Value = serde_yaml::from_str(content).unwrap_or_default();
+    let mut unknown = Vec::new();
+    check(&doc, "", known_keys::<YamlConfig>(), &mut unknown);
+    for (section, known) in [
+        ("protocols", known_keys::<ProtocolConfig>()),
+        ("ct_log", known_keys::<CtLogConfig>()),
+        ("connection_limit", known_keys::<ConnectionLimitConfig>()),
+        ("rate_limit", known_keys::<RateLimitConfig>()),
+        ("api", known_keys::<ApiConfig>()),
+        ("auth", known_keys::<AuthConfig>()),
+        ("hot_reload", known_keys::<HotReloadConfig>()),
+        ("nats", known_keys::<NatsConfig>()),
+        ("streams", known_keys::<StreamConfig>()),
+        ("dedup", known_keys::<DedupConfig>()),
+    ] {
+        if let Some(section_value) = doc.get(section) {
+            check(section_value, &format!("{section}."), known, &mut unknown);
+        }
+    }
+    for (list, known) in [
+        ("custom_logs", known_keys::<CustomCtLog>()),
+        ("static_logs", known_keys::<StaticCtLog>()),
+    ] {
+        let logs = doc.get(list).and_then(Value::as_sequence);
+        for (i, log) in logs.into_iter().flatten().enumerate() {
+            check(log, &format!("{list}[{i}]."), known, &mut unknown);
+        }
+    }
+    unknown
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1150,6 +1243,8 @@ impl Config {
         env.set(&mut nats.max_bytes, "CERTSTREAM_NATS_MAX_BYTES");
         env.set(&mut nats.on_full, "CERTSTREAM_NATS_ON_FULL");
 
+        env.warn_unknown();
+
         Self {
             host,
             port,
@@ -1337,7 +1432,12 @@ impl Config {
 
         for path in candidates {
             let parsed = match fs::read_to_string(path) {
-                Ok(content) => serde_yaml::from_str(&content).map_err(|e| e.to_string()),
+                Ok(content) => {
+                    for key in unknown_yaml_keys(&content) {
+                        env.warn(&key, "unknown setting, ignored");
+                    }
+                    serde_yaml::from_str(&content).map_err(|e| e.to_string())
+                }
                 Err(e) if explicit.is_none() => match e.kind() {
                     ErrorKind::NotFound | ErrorKind::NotADirectory => continue,
                     ErrorKind::IsADirectory => {

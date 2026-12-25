@@ -32,6 +32,7 @@ pub struct CliArgs {
     pub show_version: bool,
     pub show_help: bool,
     pub backfill: Option<Result<BackfillArgs, String>>,
+    pub unknown: Vec<String>,
 }
 
 impl CliArgs {
@@ -48,6 +49,7 @@ impl CliArgs {
                 .iter()
                 .any(|a| a == "--backfill")
                 .then(|| parse_backfill(&args)),
+            unknown: unknown_args(&args),
         }
     }
 
@@ -91,6 +93,22 @@ impl CliArgs {
 fn value_of<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
     let pos = args.iter().position(|a| a == key)?;
     args.get(pos + 1).map(String::as_str)
+}
+
+fn unknown_args(args: &[String]) -> Vec<String> {
+    let mut unknown = Vec::new();
+    let mut rest = args.iter().skip(1);
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--validate-config" | "--dry-run" | "--export-metrics" | "--backfill" | "--version"
+            | "-V" | "--help" | "-h" => {}
+            "--log" | "--start" | "--end" | "--out" => {
+                rest.next();
+            }
+            _ => unknown.push(arg.clone()),
+        }
+    }
+    unknown
 }
 
 fn parse_backfill(args: &[String]) -> Result<BackfillArgs, String> {
@@ -175,6 +193,15 @@ mod tests {
             let err = parse_backfill(&args(&bad)).unwrap_err();
             assert!(err.contains(expect), "{bad:?} → {err}");
         }
+    }
+
+    #[test]
+    fn only_arguments_nothing_reads_are_unknown() {
+        assert!(unknown_args(&args(&["-V", "--dry-run", "--backfill", "--out", "-", "--log"])).is_empty());
+        assert_eq!(
+            unknown_args(&args(&["--dryrun", "--start", "5", "config.yaml"])),
+            ["--dryrun", "config.yaml"]
+        );
     }
 
     #[test]
