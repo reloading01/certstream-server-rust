@@ -1096,13 +1096,13 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
         "source_id" => source_id.clone()
     );
 
-    // §1.5a: skip extension display-string parsing when neither full nor lite
-    // is subscribed at the config level. all_domains still populates from SAN.
+    // Skip extension display-string parsing when only `domains_only` is on.
+    // all_domains still populates from SAN.
     // `as_der` is only emitted by the `full` stream, so skip the per-cert
     // base64 encode of the whole DER unless full is enabled.
     let leaf_parse_opts = ParseOptions {
         include_der: streams.full,
-        parse_extensions: streams.full || streams.lite,
+        parse_extensions: streams.full || streams.lite || streams.v2 || nats.is_some(),
     };
     // Chain certs are only serialized by the `full` stream, so their
     // extension strings are irrelevant elsewhere.

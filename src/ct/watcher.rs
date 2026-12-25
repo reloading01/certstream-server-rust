@@ -420,16 +420,15 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
         "source_id" => source_id.clone()
     );
 
-    // §1.5a: extension display strings are only consumed by the `full` and
-    // `lite` streams; `domains_only` doesn't include them. When neither is
-    // subscribed at the config level, skip the per-cert extension-string
-    // work entirely (still populate all_domains for the DNS list).
+    // Extension display strings are in every output except `domains_only`.
+    // When none of the others is on, skip the per-cert extension-string work
+    // entirely (still populate all_domains for the DNS list).
     // `as_der` (base64 of the whole DER) is likewise only emitted by the
     // `full` stream — neither `lite`, `domains_only`, nor the REST cert
     // endpoint serve it.
     let parse_opts = ParseOptions {
         include_der: streams.full,
-        parse_extensions: streams.full || streams.lite,
+        parse_extensions: streams.full || streams.lite || streams.v2 || nats.is_some(),
     };
 
     info!(log = %log_name, url = %base_url, "starting watcher");
