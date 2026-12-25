@@ -45,7 +45,16 @@ impl TrustedProxies {
                         .ok_or_else(|| format!("`{entry}` has an invalid prefix length"))?,
                     None => max,
                 };
-                Ok((addr.to_canonical(), prefix))
+                let net = addr.to_canonical();
+                // `::ffff:a.b.c.d` is stored as IPv4, so its prefix has to be too.
+                let prefix = match prefix {
+                    96.. if net.is_ipv4() => prefix - 96,
+                    33..96 if net.is_ipv4() => {
+                        return Err(format!("`{entry}` covers more than IPv4; use the IPv4 form"));
+                    }
+                    _ => prefix,
+                };
+                Ok((net, prefix))
             })
             .collect::<Result<_, _>>()
             .map(Self)
@@ -796,6 +805,24 @@ mod tests {
         let p = proxies(&["10.0.0.0/8"]);
         let h = headers(&[("x-forwarded-for", "203.0.113.9")]);
         assert_eq!(p.client_ip(ip("::ffff:10.0.0.1"), &h), ip("203.0.113.9"));
+    }
+
+    #[test]
+    fn a_mapped_entry_covers_only_the_ipv4_range_it_names() {
+        for (entry, inside, outside) in [
+            ("::ffff:172.17.0.1", "172.17.0.1", "172.17.0.2"),
+            ("::ffff:172.17.0.1/128", "172.17.0.1", "203.0.113.50"),
+            ("::ffff:172.17.0.0/112", "172.17.9.9", "172.18.0.1"),
+            // Written as an IPv4 prefix, which is how it has always been read.
+            ("::ffff:172.17.0.0/16", "172.17.9.9", "172.18.0.1"),
+        ] {
+            let p = proxies(&[entry]);
+            assert!(p.contains(ip(inside)), "{entry} must cover {inside}");
+            assert!(!p.contains(ip(outside)), "{entry} must not cover {outside}");
+        }
+        for bad in ["::ffff:172.17.0.0/33", "::ffff:172.17.0.0/95"] {
+            assert!(TrustedProxies::parse(&[bad.to_string()]).is_err(), "{bad}");
+        }
     }
 
     /// Through a real router: the limiter and the handlers downstream read
