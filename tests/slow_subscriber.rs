@@ -445,3 +445,69 @@ async fn an_empty_payload_is_skipped_not_sent() {
         "an empty SSE event must not be sent, got:\n{sse_body}"
     );
 }
+
+/// A masked client frame with an all-zero key, so the payload is sent as is.
+fn client_frame(first_byte: u8, len: usize) -> Vec<u8> {
+    let mut frame = vec![first_byte, 0x80 | 127];
+    frame.extend_from_slice(&(len as u64).to_be_bytes());
+    frame.extend_from_slice(&[0; 4]);
+    frame.resize(frame.len() + len, b'a');
+    frame
+}
+
+/// The server has no use for client messages, so an unfinished one must not
+/// make it buffer megabytes. Close code 1009 tells the client why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_oversized_client_message_closes_the_connection() {
+    let h = Harness::start().await;
+
+    let mut sock = connect(h.addr, &ws_request(h.addr));
+    assert!(read_response_head(&mut sock).starts_with("HTTP/1.1 101"));
+
+    // A complete message below the limit is ignored, not punished.
+    sock.write_all(&client_frame(0x81, 60_000)).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    h.burst(1);
+
+    let (before, sock) = tokio::task::spawn_blocking(move || {
+        let (before, closed) = read_until_end(&mut sock, Duration::from_millis(500));
+        assert!(!closed, "a message below the limit must not end the stream");
+        (before, sock)
+    })
+    .await
+    .unwrap();
+    assert!(String::from_utf8_lossy(&before).contains("certificate_update"));
+
+    // Two fragments, neither final, that only together exceed the limit.
+    let (after, closed) = tokio::task::spawn_blocking(move || {
+        let mut sock = sock;
+        sock.write_all(&client_frame(0x01, 40_000)).unwrap();
+        sock.write_all(&client_frame(0x00, 40_000)).unwrap();
+        read_until_end(&mut sock, Duration::from_secs(3))
+    })
+    .await
+    .unwrap();
+    assert!(closed, "the connection must end instead of buffering the message");
+    let too_big = 1009u16.to_be_bytes();
+    assert!(
+        after.windows(4).any(|w| w[0] == 0x88 && w[2..] == too_big),
+        "expected a close frame with code 1009, got {after:?}"
+    );
+    assert_eq!(h.await_no_connections().await, 0);
+}
+
+/// One frame can carry the whole attack, and its header alone gives it away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_oversized_client_frame_is_refused_from_its_header() {
+    let h = Harness::start().await;
+
+    let mut sock = connect(h.addr, &ws_request(h.addr));
+    assert!(read_response_head(&mut sock).starts_with("HTTP/1.1 101"));
+    sock.write_all(&client_frame(0x81, 10_000_000)[..14]).unwrap();
+
+    let (_, closed) =
+        tokio::task::spawn_blocking(move || read_until_end(&mut sock, Duration::from_secs(3)))
+            .await
+            .unwrap();
+    assert!(closed, "a 10 MB frame must be refused before it is received");
+}

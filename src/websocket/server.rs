@@ -20,9 +20,9 @@ use tokio_tungstenite::tungstenite::{
             coding::{CloseCode, Data, OpCode},
             Frame,
         },
-        CloseFrame, Role,
+        CloseFrame, Role, WebSocketConfig,
     },
-    Message, Utf8Bytes,
+    Error as WsError, Message, Utf8Bytes,
 };
 use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
@@ -36,6 +36,14 @@ use crate::middleware::{AccountLimit, ConnectionGuard, ConnectionLimiter};
 use crate::models::PreSerializedMessage;
 
 static HEARTBEAT_JSON: &str = r#"{"message_type":"heartbeat"}"#;
+
+/// Largest message or single frame a client may send. The server ignores client
+/// messages, so this only bounds what an unfinished one can make it hold.
+const MAX_CLIENT_MESSAGE: usize = 64 * 1024;
+
+/// Allocated for the life of every connection; clients send little more than
+/// control frames.
+const READ_BUFFER_SIZE: usize = 4096;
 
 pub struct AppState {
     pub tx: broadcast::Sender<Arc<PreSerializedMessage>>,
@@ -298,7 +306,13 @@ fn upgrade_with_resume(
         let Ok(upgraded) = on_upgrade.await else {
             return;
         };
-        let socket = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
+        let config = WebSocketConfig::default()
+            .read_buffer_size(READ_BUFFER_SIZE)
+            .max_message_size(Some(MAX_CLIENT_MESSAGE))
+            .max_frame_size(Some(MAX_CLIENT_MESSAGE));
+        let socket =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
+                .await;
         handle_socket(socket, feed, stream_type, state, ip, guard, replay).await;
     });
 
@@ -526,6 +540,14 @@ async fn handle_socket(
                     }
                     Some(Ok(Message::Pong(_))) => {
                         last_pong = std::time::Instant::now();
+                    }
+                    Some(Err(WsError::Capacity(_))) => {
+                        let too_big = Message::Close(Some(CloseFrame {
+                            code: CloseCode::Size,
+                            reason: Utf8Bytes::from_static("message too large"),
+                        }));
+                        send_with_deadline(&mut sender, too_big, WRITE_TIMEOUT).await;
+                        break;
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
                         break;
