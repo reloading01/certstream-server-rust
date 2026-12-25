@@ -6,7 +6,7 @@ ARG TARGETPLATFORM
 RUN apk add --no-cache build-base make musl-dev pkgconf openssl-dev openssl-libs-static
 
 WORKDIR /app
-COPY Cargo.toml Cargo.lock* ./
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
 ENV OPENSSL_STATIC=1
@@ -15,18 +15,22 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     case "$TARGETPLATFORM" in \
       "linux/amd64"|"") export RUSTFLAGS="-C target-cpu=x86-64-v3" ;; \
     esac && \
-    cargo build --release && \
+    cargo build --release --locked && \
     cp target/release/certstream-server-rust /usr/local/bin/certstream-server-rust
 
-FROM alpine:3.21
+FROM alpine:3.22
 
 RUN apk add --no-cache ca-certificates curl
 
 COPY --from=builder /usr/local/bin/certstream-server-rust /usr/local/bin/
+COPY packaging/docker-healthcheck.sh /usr/local/bin/docker-healthcheck
+
+# The server looks for config.yaml in its working directory, which is /. The
+# published examples used to mount it at /app/config.yaml, so follow that too.
+RUN mkdir -p /var/lib/certstream && ln -s /app/config.yaml /config.yaml
 
 EXPOSE 8080
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -sf http://localhost:8080/health/deep | grep -q '"status":"healthy"' || exit 1
+HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 CMD ["docker-healthcheck"]
 
 CMD ["certstream-server-rust"]
