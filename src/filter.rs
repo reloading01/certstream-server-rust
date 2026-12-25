@@ -1,10 +1,9 @@
 //! Server-side subscription filters.
 //!
 //! A consumer watching one organisation's domains does not need the whole
-//! firehose. Filtering here costs one match per *distinct* filter per
-//! certificate, no matter how many subscribers share it — subscribers with
-//! the same filter are served from one group, and the already-serialized
-//! payload is handed to the group rather than re-rendered per client.
+//! firehose. Subscribers with the same filter are served from one group, all
+//! groups' domains are looked up together, and the already-serialized payload
+//! is handed to the group rather than re-rendered per client.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -26,9 +25,13 @@ use crate::models::{LeafCert, PreSerializedMessage};
 /// unfiltered stream and its own index.
 pub const MAX_TERMS_PER_FIELD: usize = 20;
 
-/// Distinct filters the server will evaluate. Every certificate is matched
-/// against every group, so this is the real cost ceiling of the feature.
-pub const MAX_GROUPS: usize = 64;
+/// Distinct filters the server will evaluate. Each group is one bit of a
+/// [`GroupSet`].
+pub const MAX_GROUPS: usize = GroupSet::BITS as usize;
+
+/// Longest `domain` term accepted, the limit for a DNS name. It also bounds
+/// the work a certificate with absurdly long names can cause.
+const MAX_DOMAIN_LEN: usize = 253;
 
 /// Distinct filters one client may hold open, so that no single one can take
 /// every group. Generous, because an office behind NAT counts as one client.
@@ -42,6 +45,7 @@ const GROUP_BUFFER: usize = 256;
 pub enum FilterError {
     TooManyTerms { field: &'static str, max: usize },
     EmptyTerm { field: &'static str },
+    DomainTooLong,
     TooManyGroups,
     TooManyForClient,
 }
@@ -53,6 +57,9 @@ impl std::fmt::Display for FilterError {
                 write!(f, "at most {max} `{field}` terms are accepted")
             }
             Self::EmptyTerm { field } => write!(f, "`{field}` contains an empty term"),
+            Self::DomainTooLong => {
+                write!(f, "`domain` terms may be at most {MAX_DOMAIN_LEN} bytes long")
+            }
             Self::TooManyGroups => write!(
                 f,
                 "the server is already evaluating {MAX_GROUPS} distinct filters"
@@ -87,6 +94,9 @@ impl Filter {
     pub fn parse(domain: Option<&str>, issuer: Option<&str>) -> Result<Option<Self>, FilterError> {
         let domains = parse_terms(domain, "domain", normalize_domain)?;
         let issuers = parse_terms(issuer, "issuer", |t| t.to_lowercase())?;
+        if domains.iter().any(|d| d.len() > MAX_DOMAIN_LEN) {
+            return Err(FilterError::DomainTooLong);
+        }
 
         if domains.is_empty() && issuers.is_empty() {
             return Ok(None);
@@ -107,29 +117,14 @@ impl Filter {
         format!("d={}|i={}", domains.join(","), issuers.join(","))
     }
 
-    pub fn matches(&self, leaf: &LeafCert) -> bool {
-        if !self.domains.is_empty()
-            && !leaf
-                .all_domains
-                .iter()
-                .any(|candidate| self.domains.iter().any(|f| domain_matches(f, candidate)))
-        {
-            return false;
-        }
-
-        if !self.issuers.is_empty() {
-            let cn = leaf.issuer.cn.as_deref().unwrap_or("");
-            let o = leaf.issuer.o.as_deref().unwrap_or("");
-            if !self
+    fn issuer_matches(&self, leaf: &LeafCert) -> bool {
+        let cn = leaf.issuer.cn.as_deref().unwrap_or("");
+        let o = leaf.issuer.o.as_deref().unwrap_or("");
+        self.issuers.is_empty()
+            || self
                 .issuers
                 .iter()
                 .any(|f| contains_ignore_ascii_case(cn, f) || contains_ignore_ascii_case(o, f))
-            {
-                return false;
-            }
-        }
-
-        true
     }
 }
 
@@ -172,28 +167,6 @@ fn normalize_domain(raw: &str) -> String {
         .to_lowercase()
 }
 
-/// True when `candidate` is `filter` or a subdomain of it.
-///
-/// The boundary check is the whole point: without the `.` test,
-/// `notexample.com` ends with `example.com` and would match a filter for it.
-/// A wildcard SAN is matched on the name it wildcards, so `*.example.com`
-/// matches a filter for `example.com`.
-fn domain_matches(filter: &str, candidate: &str) -> bool {
-    let candidate = candidate.trim_end_matches('.');
-    // Bytes, because the lengths can put the split inside a UTF-8 character.
-    let candidate = candidate.strip_prefix("*.").unwrap_or(candidate).as_bytes();
-    let filter = filter.as_bytes();
-
-    match candidate.len().cmp(&filter.len()) {
-        std::cmp::Ordering::Equal => candidate.eq_ignore_ascii_case(filter),
-        std::cmp::Ordering::Greater => {
-            let (head, tail) = candidate.split_at(candidate.len() - filter.len());
-            head.ends_with(b".") && tail.eq_ignore_ascii_case(filter)
-        }
-        std::cmp::Ordering::Less => false,
-    }
-}
-
 /// `needle` is already lowercase; `haystack` comes off the certificate.
 fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
@@ -227,7 +200,12 @@ fn limited_client(ip: IpAddr) -> Option<IpAddr> {
     }
 }
 
+/// A set of open groups, one bit each.
+type GroupSet = u64;
+
 struct FilterGroup {
+    /// This group's bit, unique among the open ones.
+    bit: GroupSet,
     filter: Filter,
     tx: broadcast::Sender<Arc<PreSerializedMessage>>,
     /// One entry per open subscription, see [`limited_client`].
@@ -246,7 +224,73 @@ struct FilterGroup {
 #[derive(Default)]
 struct HubInner {
     groups: HashMap<String, FilterGroup>,
+    /// Domain term to the groups that list it, so that a certificate costs one
+    /// lookup per label of its names and not one comparison per term.
+    by_domain: HashMap<String, GroupSet>,
     dispatching: bool,
+}
+
+impl HubInner {
+    fn open_group(&mut self, key: &str, filter: Filter) {
+        let taken = self.groups.values().fold(0, |set, group| set | group.bit);
+        let bit = 1 << (!taken).trailing_zeros();
+        for domain in &filter.domains {
+            *self.by_domain.entry(domain.clone()).or_default() |= bit;
+        }
+        let group = FilterGroup {
+            bit,
+            filter,
+            tx: broadcast::channel(GROUP_BUFFER).0,
+            seats: Vec::new(),
+            upstream_gap: Arc::new(AtomicU64::new(0)),
+        };
+        self.groups.insert(key.to_owned(), group);
+    }
+
+    fn close_group(&mut self, key: &str) {
+        let Some(group) = self.groups.remove(key) else {
+            return;
+        };
+        for domain in &group.filter.domains {
+            if let Entry::Occupied(mut listed) = self.by_domain.entry(domain.clone()) {
+                *listed.get_mut() &= !group.bit;
+                if *listed.get() == 0 {
+                    listed.remove();
+                }
+            }
+        }
+    }
+
+    /// The groups whose `domain` terms cover one of `names`: the name itself
+    /// or a parent of it, cut only at a `.` so that `notexample.com` is not
+    /// covered by `example.com`. A wildcard counts as the name it wildcards.
+    fn groups_covering(&self, names: &[String]) -> GroupSet {
+        let mut covering = 0;
+        if self.by_domain.is_empty() {
+            return covering;
+        }
+        let mut lowercase = String::new();
+        for name in names {
+            lowercase.clear();
+            lowercase.push_str(name);
+            lowercase.make_ascii_lowercase();
+            let name = lowercase.trim_end_matches('.');
+            let name = name.strip_prefix("*.").unwrap_or(name);
+            let parents = std::iter::successors(Some(name), |n| Some(n.split_once('.')?.1));
+            for domain in parents.filter(|domain| domain.len() <= MAX_DOMAIN_LEN) {
+                covering |= self.by_domain.get(domain).copied().unwrap_or(0);
+            }
+        }
+        covering
+    }
+
+    fn matching(&self, leaf: &LeafCert) -> impl Iterator<Item = &FilterGroup> {
+        let covering = self.groups_covering(&leaf.all_domains);
+        self.groups.values().filter(move |group| {
+            (group.filter.domains.is_empty() || covering & group.bit != 0)
+                && group.filter.issuer_matches(leaf)
+        })
+    }
 }
 
 /// A seat in a filter group: the group's channel, plus a view of what the
@@ -263,14 +307,13 @@ pub struct Subscription {
 impl Drop for Subscription {
     fn drop(&mut self) {
         let mut inner = self.hub.inner.lock();
-        if let Entry::Occupied(mut group) = inner.groups.entry(std::mem::take(&mut self.key)) {
-            let seats = &mut group.get_mut().seats;
-            if let Some(seat) = seats.iter().position(|client| *client == self.client) {
-                seats.swap_remove(seat);
+        if let Some(group) = inner.groups.get_mut(&self.key) {
+            if let Some(seat) = group.seats.iter().position(|client| *client == self.client) {
+                group.seats.swap_remove(seat);
             }
-            if seats.is_empty() {
-                debug!(filter = %group.key(), "closing empty filter group");
-                group.remove();
+            if group.seats.is_empty() {
+                debug!(filter = %self.key, "closing empty filter group");
+                inner.close_group(&self.key);
             }
         }
         metrics::gauge!("certstream_filter_groups").set(inner.groups.len() as f64);
@@ -332,17 +375,11 @@ impl FilterHub {
             if client.is_some() && held.count() >= MAX_GROUPS_PER_CLIENT {
                 return Err(FilterError::TooManyForClient);
             }
+            debug!(filter = %key, "opening filter group");
+            inner.open_group(&key, filter);
         }
 
-        let group = inner.groups.entry(key.clone()).or_insert_with(|| {
-            debug!(filter = %key, "opening filter group");
-            FilterGroup {
-                filter,
-                tx: broadcast::channel(GROUP_BUFFER).0,
-                seats: Vec::new(),
-                upstream_gap: Arc::new(AtomicU64::new(0)),
-            }
-        });
+        let group = inner.groups.get_mut(&key).expect("the group was just opened");
         group.seats.push(client);
         let subscription = Subscription {
             rx: group.tx.subscribe(),
@@ -412,10 +449,8 @@ impl FilterHub {
                 // no group.
                 && let Some(leaf) = msg.leaf.as_deref()
             {
-                for group in inner.groups.values() {
-                    if group.filter.matches(leaf) {
-                        let _ = group.tx.send(Arc::clone(&msg));
-                    }
+                for group in inner.matching(leaf) {
+                    let _ = group.tx.send(Arc::clone(&msg));
                 }
             }
         }
@@ -468,13 +503,20 @@ mod tests {
         Filter::parse(domain, issuer).unwrap().unwrap()
     }
 
+    /// What the dispatcher does with one open group.
+    fn matches(filter: &Filter, leaf: &LeafCert) -> bool {
+        let mut inner = HubInner::default();
+        inner.open_group("under test", filter.clone());
+        inner.matching(leaf).count() == 1
+    }
+
     /// The rule the whole domain matcher exists for.
     #[test]
     fn a_filter_does_not_match_a_name_that_merely_ends_with_it() {
         let f = filter(Some("example.com"), None);
-        assert!(!f.matches(&leaf_with(&["notexample.com"], "R10", "Let's Encrypt")));
-        assert!(!f.matches(&leaf_with(&["myexample.com"], "R10", "Let's Encrypt")));
-        assert!(!f.matches(&leaf_with(&["example.com.evil.net"], "R10", "X")));
+        assert!(!matches(&f, &leaf_with(&["notexample.com"], "R10", "Let's Encrypt")));
+        assert!(!matches(&f, &leaf_with(&["myexample.com"], "R10", "Let's Encrypt")));
+        assert!(!matches(&f, &leaf_with(&["example.com.evil.net"], "R10", "X")));
     }
 
     #[test]
@@ -488,7 +530,7 @@ mod tests {
             "WWW.Example.Com",
             "example.com.",
         ] {
-            assert!(f.matches(&leaf_with(&[name], "R10", "X")), "{name}");
+            assert!(matches(&f, &leaf_with(&[name], "R10", "X")), "{name}");
         }
     }
 
@@ -497,11 +539,11 @@ mod tests {
     #[test]
     fn a_wildcard_san_matches_the_name_it_wildcards() {
         let f = filter(Some("example.com"), None);
-        assert!(f.matches(&leaf_with(&["*.example.com"], "R10", "X")));
+        assert!(matches(&f, &leaf_with(&["*.example.com"], "R10", "X")));
 
         let deeper = filter(Some("sub.example.com"), None);
-        assert!(deeper.matches(&leaf_with(&["*.sub.example.com"], "R10", "X")));
-        assert!(!deeper.matches(&leaf_with(&["*.other.example.com"], "R10", "X")));
+        assert!(matches(&deeper, &leaf_with(&["*.sub.example.com"], "R10", "X")));
+        assert!(!matches(&deeper, &leaf_with(&["*.other.example.com"], "R10", "X")));
     }
 
     /// Certificate names are not always ASCII: an organisation name in the CN
@@ -510,43 +552,79 @@ mod tests {
     fn a_name_outside_ascii_is_compared_like_any_other() {
         let leaf = leaf_with(&["Stadtwerke Köln GmbH", "www.köln.example"], "R10", "X");
         for len in 1..30 {
-            assert!(!filter(Some(&"a".repeat(len)), None).matches(&leaf), "{len} bytes");
+            assert!(!matches(&filter(Some(&"a".repeat(len)), None), &leaf), "{len} bytes");
         }
-        assert!(filter(Some("köln.example"), None).matches(&leaf));
+        assert!(matches(&filter(Some("köln.example"), None), &leaf));
     }
 
     #[test]
     fn any_matching_san_is_enough() {
         let f = filter(Some("example.com"), None);
-        assert!(f.matches(&leaf_with(&["other.org", "www.example.com"], "R10", "X")));
-        assert!(!f.matches(&leaf_with(&["other.org", "third.net"], "R10", "X")));
+        assert!(matches(&f, &leaf_with(&["other.org", "www.example.com"], "R10", "X")));
+        assert!(!matches(&f, &leaf_with(&["other.org", "third.net"], "R10", "X")));
+    }
+
+    #[test]
+    fn each_group_is_matched_on_its_own_terms() {
+        let mut inner = HubInner::default();
+        for (key, domain, issuer) in [
+            ("a", Some("example.com,www.example.com"), None),
+            ("b", Some("example.com"), Some("other ca")),
+            ("c", Some("sub.example.com"), None),
+            ("d", None, Some("let's encrypt")),
+        ] {
+            inner.open_group(key, filter(domain, issuer));
+        }
+        let matching = |inner: &HubInner, names: &[&str]| {
+            let leaf = leaf_with(names, "R10", "Let's Encrypt");
+            let bits: Vec<_> = inner.matching(&leaf).map(|g| g.bit).collect();
+            let mut keys: Vec<_> = inner
+                .groups
+                .iter()
+                .filter(|(_, g)| bits.contains(&g.bit))
+                .map(|(key, _)| key.clone())
+                .collect();
+            keys.sort();
+            assert_eq!(bits.len(), keys.len(), "a group was handed the certificate twice");
+            keys.concat()
+        };
+
+        assert_eq!(matching(&inner, &["www.example.com", "example.com"]), "ad");
+        assert_eq!(matching(&inner, &["x.sub.example.com"]), "acd");
+        assert_eq!(matching(&inner, &["other.org"]), "d");
+
+        // A new group reuses the bit of a closed one, not its terms.
+        inner.close_group("a");
+        inner.open_group("e", filter(Some("other.org"), None));
+        assert_eq!(matching(&inner, &["www.example.com"]), "d");
+        assert_eq!(matching(&inner, &["other.org"]), "de");
     }
 
     #[test]
     fn issuer_matches_the_cn_or_the_o() {
         let by_o = filter(None, Some("let's encrypt"));
-        assert!(by_o.matches(&leaf_with(&["a.com"], "R10", "Let's Encrypt")));
-        assert!(!by_o.matches(&leaf_with(&["a.com"], "WE1", "Google Trust Services")));
+        assert!(matches(&by_o, &leaf_with(&["a.com"], "R10", "Let's Encrypt")));
+        assert!(!matches(&by_o, &leaf_with(&["a.com"], "WE1", "Google Trust Services")));
 
         let by_cn = filter(None, Some("r10"));
-        assert!(by_cn.matches(&leaf_with(&["a.com"], "R10", "Let's Encrypt")));
-        assert!(!by_cn.matches(&leaf_with(&["a.com"], "R11", "Let's Encrypt")));
+        assert!(matches(&by_cn, &leaf_with(&["a.com"], "R10", "Let's Encrypt")));
+        assert!(!matches(&by_cn, &leaf_with(&["a.com"], "R11", "Let's Encrypt")));
     }
 
     #[test]
     fn domain_and_issuer_are_both_required_when_both_are_given() {
         let f = filter(Some("example.com"), Some("let's encrypt"));
-        assert!(f.matches(&leaf_with(&["www.example.com"], "R10", "Let's Encrypt")));
-        assert!(!f.matches(&leaf_with(&["www.example.com"], "WE1", "Google Trust Services")));
-        assert!(!f.matches(&leaf_with(&["www.other.org"], "R10", "Let's Encrypt")));
+        assert!(matches(&f, &leaf_with(&["www.example.com"], "R10", "Let's Encrypt")));
+        assert!(!matches(&f, &leaf_with(&["www.example.com"], "WE1", "Google Trust Services")));
+        assert!(!matches(&f, &leaf_with(&["www.other.org"], "R10", "Let's Encrypt")));
     }
 
     #[test]
     fn terms_within_a_field_are_alternatives() {
         let f = filter(Some("example.com,other.org"), None);
-        assert!(f.matches(&leaf_with(&["a.example.com"], "R10", "X")));
-        assert!(f.matches(&leaf_with(&["b.other.org"], "R10", "X")));
-        assert!(!f.matches(&leaf_with(&["c.third.net"], "R10", "X")));
+        assert!(matches(&f, &leaf_with(&["a.example.com"], "R10", "X")));
+        assert!(matches(&f, &leaf_with(&["b.other.org"], "R10", "X")));
+        assert!(!matches(&f, &leaf_with(&["c.third.net"], "R10", "X")));
     }
 
     /// Same request, different spelling: one group, one evaluation.
@@ -571,6 +649,13 @@ mod tests {
         assert_eq!(
             Filter::parse(Some("a.com,,b.com"), None),
             Err(FilterError::EmptyTerm { field: "domain" })
+        );
+
+        let longest = "a".repeat(MAX_DOMAIN_LEN);
+        assert!(Filter::parse(Some(&longest), None).is_ok());
+        assert_eq!(
+            Filter::parse(Some(&format!("{longest}a")), None),
+            Err(FilterError::DomainTooLong)
         );
 
         let too_many = (0..=MAX_TERMS_PER_FIELD)
