@@ -5,7 +5,9 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-use crate::config::{AuthConfig, ConnectionLimitConfig, RateLimitConfig};
+use crate::config::{
+    resolve_access, unknown_yaml_keys, AuthConfig, ConnectionLimitConfig, RateLimitConfig,
+};
 
 #[derive(Debug, Clone)]
 pub struct HotReloadableConfig {
@@ -139,7 +141,10 @@ fn load_hot_reloadable_config(
     match std::fs::read_to_string(path) {
         Ok(content) => match serde_yaml::from_str::<PartialConfig>(&content) {
             Ok(cfg) => {
-                let config = HotReloadableConfig {
+                for key in unknown_yaml_keys(&content) {
+                    warn!(setting = %key, "hot reload: unknown setting, ignored");
+                }
+                let mut config = HotReloadableConfig {
                     // Missing section → keep current. NEVER fall back to
                     // Default::default() (which would disable auth/rate-limit).
                     connection_limit: cfg
@@ -150,6 +155,17 @@ fn load_hot_reloadable_config(
                         .unwrap_or_else(|| current.rate_limit.clone()),
                     auth: cfg.auth.unwrap_or_else(|| current.auth.clone()),
                 };
+                let errors = resolve_access(
+                    &mut config.connection_limit,
+                    &mut config.rate_limit,
+                    &mut config.auth,
+                );
+                if !errors.is_empty() {
+                    for e in errors {
+                        error!(setting = %e.field, error = %e.message, "hot reload: file rejected, keeping the current configuration");
+                    }
+                    return None;
+                }
                 info!(
                     connection_limit_enabled = config.connection_limit.enabled,
                     rate_limit_enabled = config.rate_limit.enabled,
@@ -173,6 +189,10 @@ fn load_hot_reloadable_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_yaml(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("certstream-reload-{name}-{}.yaml", std::process::id()))
+    }
 
     fn make_default_config() -> HotReloadableConfig {
         HotReloadableConfig {
@@ -209,7 +229,7 @@ mod tests {
 
     #[test]
     fn test_load_valid_yaml() {
-        let dir = std::env::temp_dir().join("certstream_test_valid.yaml");
+        let dir = temp_yaml("valid");
         let yaml = r#"
 connection_limit:
   enabled: true
@@ -236,11 +256,27 @@ auth:
 
     #[test]
     fn test_load_invalid_yaml() {
-        let dir = std::env::temp_dir().join("certstream_test_invalid.yaml");
+        let dir = temp_yaml("invalid");
         std::fs::write(&dir, ":::not: [valid yaml").unwrap();
         let result = load_hot_reloadable_config(dir.to_str().unwrap(), &make_default_config());
         assert!(result.is_none());
         let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn values_startup_would_refuse_keep_the_current_config() {
+        let path = temp_yaml("refused");
+        for yaml in [
+            "connection_limit: {enabled: true, max_connections: 0}\n",
+            "rate_limit: {enabled: true, refill_rate: -1}\n",
+            "auth: {enabled: true}\n",
+            "auth: {enabled: true, tokens: [a], header_name: 'X Token'}\n",
+        ] {
+            std::fs::write(&path, yaml).unwrap();
+            let loaded = load_hot_reloadable_config(path.to_str().unwrap(), &make_default_config());
+            assert!(loaded.is_none(), "{yaml}");
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -257,7 +293,7 @@ auth:
         // An empty YAML must not read as all-defaults, which
         // SILENTLY DISABLED auth/rate-limit even if they were on at startup.
         // Now an empty (or partial) YAML must preserve the current state.
-        let dir = std::env::temp_dir().join("certstream_test_empty.yaml");
+        let dir = temp_yaml("empty");
         std::fs::write(&dir, "").unwrap();
 
         let mut current = make_default_config();
@@ -278,7 +314,7 @@ auth:
     #[test]
     fn test_partial_yaml_only_overrides_specified_sections() {
         // YAML that only sets connection_limit must not touch auth/rate_limit.
-        let dir = std::env::temp_dir().join("certstream_test_partial.yaml");
+        let dir = temp_yaml("partial");
         std::fs::write(
             &dir,
             "connection_limit:\n  enabled: true\n  max_connections: 42\n",
@@ -287,6 +323,7 @@ auth:
 
         let mut current = make_default_config();
         current.auth.enabled = true;
+        current.auth.tokens = vec!["startup-token".into()];
         current.rate_limit.enabled = true;
 
         let result = load_hot_reloadable_config(dir.to_str().unwrap(), &current).unwrap();

@@ -91,6 +91,28 @@ impl EnvOverrides {
         });
     }
 
+    fn set_access(
+        &mut self,
+        connection_limit: &mut ConnectionLimitConfig,
+        rate_limit: &mut RateLimitConfig,
+        auth: &mut AuthConfig,
+    ) {
+        self.set_flag(&mut connection_limit.enabled, "CERTSTREAM_CONNECTION_LIMIT_ENABLED");
+        self.set(
+            &mut connection_limit.max_connections,
+            "CERTSTREAM_CONNECTION_LIMIT_MAX_CONNECTIONS",
+        );
+        self.set_some(
+            &mut connection_limit.per_ip_limit,
+            "CERTSTREAM_CONNECTION_LIMIT_PER_IP_LIMIT",
+        );
+        self.set_flag(&mut rate_limit.enabled, "CERTSTREAM_RATE_LIMIT_ENABLED");
+        self.set_flag(&mut auth.enabled, "CERTSTREAM_AUTH_ENABLED");
+        self.set_list(&mut auth.tokens, "CERTSTREAM_AUTH_TOKENS");
+        self.set(&mut auth.header_name, "CERTSTREAM_AUTH_HEADER_NAME");
+        auth.tokens.retain(|token| !token.trim().is_empty());
+    }
+
     /// Call after every setting has been read.
     fn warn_unknown(&mut self) {
         let unknown: Vec<String> = self
@@ -103,6 +125,56 @@ impl EnvOverrides {
             self.warn(&name, "unknown variable, ignored");
         }
     }
+}
+
+/// Finishes sections read by a hot reload the way startup does: environment
+/// first, then validation. Returns what makes them unusable.
+pub fn resolve_access(
+    connection_limit: &mut ConnectionLimitConfig,
+    rate_limit: &mut RateLimitConfig,
+    auth: &mut AuthConfig,
+) -> Vec<ConfigValidationError> {
+    let mut env = EnvOverrides::from_process();
+    env.set_access(connection_limit, rate_limit, auth);
+    env.errors.extend(check_access(connection_limit, rate_limit, auth));
+    env.errors
+}
+
+fn check_access(
+    connection_limit: &ConnectionLimitConfig,
+    rate_limit: &RateLimitConfig,
+    auth: &AuthConfig,
+) -> Vec<ConfigValidationError> {
+    let mut errors = Vec::new();
+    if auth.enabled && auth.tokens.is_empty() {
+        errors.push(ConfigValidationError {
+            field: "auth.tokens".to_string(),
+            message: "Auth is enabled but no token is set, so every request would be refused"
+                .to_string(),
+        });
+    }
+
+    if auth.enabled && axum::http::HeaderName::try_from(&auth.header_name).is_err() {
+        errors.push(ConfigValidationError {
+            field: "auth.header_name".to_string(),
+            message: format!("`{}` is not a valid HTTP header name", auth.header_name),
+        });
+    }
+
+    if connection_limit.enabled && connection_limit.max_connections == 0 {
+        errors.push(ConfigValidationError {
+            field: "connection_limit.max_connections".to_string(),
+            message: "Max connections must be greater than 0 when enabled".to_string(),
+        });
+    }
+
+    if rate_limit.enabled && rate_limit.refill_rate <= 0.0 {
+        errors.push(ConfigValidationError {
+            field: "rate_limit.refill_rate".to_string(),
+            message: "Refill rate must be positive".to_string(),
+        });
+    }
+    errors
 }
 
 fn parse_host(raw: &str) -> Option<IpAddr> {
@@ -1196,29 +1268,16 @@ impl Config {
         env.set_list(&mut ct_log.excluded_logs, "CERTSTREAM_CT_LOG_EXCLUDED_LOGS");
 
         let mut connection_limit = yaml_config.connection_limit.unwrap_or_default();
-        env.set_flag(&mut connection_limit.enabled, "CERTSTREAM_CONNECTION_LIMIT_ENABLED");
-        env.set(
-            &mut connection_limit.max_connections,
-            "CERTSTREAM_CONNECTION_LIMIT_MAX_CONNECTIONS",
-        );
-        env.set_some(
-            &mut connection_limit.per_ip_limit,
-            "CERTSTREAM_CONNECTION_LIMIT_PER_IP_LIMIT",
-        );
 
         let mut trusted_proxies = yaml_config.trusted_proxies;
         env.set_list(&mut trusted_proxies, "CERTSTREAM_TRUSTED_PROXIES");
 
         let mut rate_limit = yaml_config.rate_limit.unwrap_or_default();
-        env.set_flag(&mut rate_limit.enabled, "CERTSTREAM_RATE_LIMIT_ENABLED");
 
         let api = yaml_config.api.unwrap_or_default();
 
         let mut auth = yaml_config.auth.unwrap_or_default();
-        env.set_flag(&mut auth.enabled, "CERTSTREAM_AUTH_ENABLED");
-        env.set_list(&mut auth.tokens, "CERTSTREAM_AUTH_TOKENS");
-        env.set(&mut auth.header_name, "CERTSTREAM_AUTH_HEADER_NAME");
-        auth.tokens.retain(|token| !token.trim().is_empty());
+        env.set_access(&mut connection_limit, &mut rate_limit, &mut auth);
 
         let mut hot_reload = yaml_config.hot_reload.unwrap_or_default();
         env.set_flag(&mut hot_reload.enabled, "CERTSTREAM_HOT_RELOAD_ENABLED");
@@ -1342,27 +1401,7 @@ impl Config {
             }
         }
 
-        if self.auth.enabled && self.auth.tokens.is_empty() {
-            errors.push(ConfigValidationError {
-                field: "auth.tokens".to_string(),
-                message: "Auth is enabled but no token is set, so every request would be refused"
-                    .to_string(),
-            });
-        }
-
-        if self.connection_limit.enabled && self.connection_limit.max_connections == 0 {
-            errors.push(ConfigValidationError {
-                field: "connection_limit.max_connections".to_string(),
-                message: "Max connections must be greater than 0 when enabled".to_string(),
-            });
-        }
-
-        if self.rate_limit.enabled && self.rate_limit.refill_rate <= 0.0 {
-            errors.push(ConfigValidationError {
-                field: "rate_limit.refill_rate".to_string(),
-                message: "Refill rate must be positive".to_string(),
-            });
-        }
+        errors.extend(check_access(&self.connection_limit, &self.rate_limit, &self.auth));
 
         if self.ct_log.start_overlap_leaves > MAX_START_OVERLAP_LEAVES {
             errors.push(ConfigValidationError {

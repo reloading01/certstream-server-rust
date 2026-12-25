@@ -7,7 +7,7 @@
 //! blocking HTTP client.
 
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -123,5 +123,86 @@ async fn server_serves_health_and_metrics() {
         .expect("404");
     assert_eq!(resp.status(), 404);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A dry-run server configured by `dir/config.yaml` and `env`, on a port of
+/// its own.
+struct Server {
+    _child: ServerHandle,
+    client: reqwest::Client,
+    base: String,
+}
+
+impl Server {
+    async fn start(dir: &Path, env: &[(&str, &str)]) -> Self {
+        let port = pick_port();
+        let child = Command::new(BIN)
+            .current_dir(dir)
+            .env("CERTSTREAM_CONFIG", dir.join("config.yaml"))
+            .env("CERTSTREAM_HOST", "127.0.0.1")
+            .env("CERTSTREAM_PORT", port.to_string())
+            .envs(env.iter().copied())
+            .arg("--dry-run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn server");
+        let child = ServerHandle(child);
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        assert!(wait_until_healthy(&client, port, Duration::from_secs(15)).await);
+        let base = format!("http://127.0.0.1:{port}");
+        Self { _child: child, client, base }
+    }
+
+    async fn stats(&self, token: Option<&str>) -> u16 {
+        let mut request = self.client.get(format!("{}/api/stats", self.base));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        request.send().await.expect("/api/stats").status().as_u16()
+    }
+
+    /// Writes the config file and waits until the server has applied it.
+    async fn reload(&self, dir: &Path, yaml: &str) {
+        let before = self.reloads().await;
+        std::fs::write(dir.join("config.yaml"), yaml).unwrap();
+        let start = Instant::now();
+        while self.reloads().await == before {
+            assert!(start.elapsed() < Duration::from_secs(15), "never reloaded: {yaml}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn reloads(&self) -> Option<String> {
+        let metrics = self.client.get(format!("{}/metrics", self.base)).send().await;
+        let body = metrics.expect("/metrics").text().await.expect("read metrics");
+        body.lines()
+            .find(|line| line.starts_with("certstream_config_reloads "))
+            .map(str::to_string)
+    }
+}
+
+const RELOADING: &str = "hot_reload: {enabled: true}\nprotocols: {api: true}\n";
+
+/// An edit to anything else in the file must not undo auth that came from the
+/// environment.
+#[tokio::test]
+async fn a_reload_keeps_what_the_environment_set() {
+    let dir = empty_dir("reload-env");
+    let yaml = format!("{RELOADING}auth: {{enabled: false, tokens: [from-yaml]}}\n");
+    std::fs::write(dir.join("config.yaml"), &yaml).unwrap();
+    let env = [("CERTSTREAM_AUTH_ENABLED", "true"), ("CERTSTREAM_AUTH_TOKENS", "from-env")];
+    let server = Server::start(&dir, &env).await;
+
+    for edit in 0..2 {
+        assert_eq!(server.stats(None).await, 401);
+        assert_eq!(server.stats(Some("from-yaml")).await, 401);
+        assert_eq!(server.stats(Some("from-env")).await, 200);
+        server.reload(&dir, &format!("{yaml}# edit {edit}\n")).await;
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

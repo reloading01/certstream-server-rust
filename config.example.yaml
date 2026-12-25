@@ -191,6 +191,10 @@ auth:
   tokens: []
   header_name: "Authorization"
 
+# Applies changes to connection_limit, rate_limit and auth without a restart,
+# from this file or from watch_path. Environment variables keep winning over
+# the file, and a file that would not pass --validate-config is logged and
+# ignored.
 hot_reload:
   enabled: false
   watch_path: null
