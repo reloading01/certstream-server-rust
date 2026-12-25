@@ -16,7 +16,7 @@ use certstream_server_rust::api::ServerStats;
 use certstream_server_rust::config::{ConnectionLimitConfig, StreamConfig};
 use certstream_server_rust::deflate::DeflateHub;
 use certstream_server_rust::filter::FilterHub;
-use certstream_server_rust::middleware::ConnectionLimiter;
+use certstream_server_rust::middleware::{resolve_client_ip, ConnectionLimiter, TrustedProxies};
 use certstream_server_rust::models::{Extensions, LeafCert, PreSerializedMessage, Subject};
 use certstream_server_rust::sse::handle_sse_stream;
 use certstream_server_rust::websocket::{AppState, ConnectionCounter};
@@ -54,7 +54,11 @@ async fn start() -> Harness {
 
     let app = Router::new()
         .route("/sse", get(handle_sse_stream))
-        .with_state(state);
+        .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::new(TrustedProxies::parse(&["127.0.0.1".to_string()]).unwrap()),
+            resolve_client_ip,
+        ));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -107,10 +111,16 @@ fn message(domain: &str, issuer_o: &str) -> Arc<PreSerializedMessage> {
 }
 
 fn open_sse(addr: SocketAddr, query: &str) -> TcpStream {
+    open_sse_from(addr, query, "127.0.0.1")
+}
+
+/// `client` is the address the trusted proxy in front of the server reports.
+fn open_sse_from(addr: SocketAddr, query: &str, client: &str) -> TcpStream {
     let mut sock = TcpStream::connect(addr).unwrap();
     sock.write_all(
         format!(
-            "GET /sse?{query} HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n\r\n"
+            "GET /sse?{query} HTTP/1.1\r\nHost: {addr}\r\nX-Forwarded-For: {client}\r\n\
+             Accept: text/event-stream\r\n\r\n"
         )
         .as_bytes(),
     )
@@ -277,4 +287,25 @@ async fn filters_leave_no_subscriber_behind() {
         "the dispatcher must release the main channel once no filters remain"
     );
     assert!(!h.filters.active());
+}
+
+/// The number of distinct filters is limited server-wide, so one client that
+/// could open all of them would lock everybody else out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_client_cannot_use_up_every_filter() {
+    let h = start().await;
+
+    let mut held = Vec::new();
+    let refused = (0..64).find_map(|i| {
+        let mut sock = open_sse_from(h.addr, &format!("domain=d{i}.example"), "198.51.100.7");
+        let head = read_head(&mut sock);
+        held.push(sock);
+        (!head.starts_with("HTTP/1.1 200")).then_some(head)
+    });
+
+    let mut other = open_sse_from(h.addr, "domain=example.com", "203.0.113.9");
+    let head = read_head(&mut other);
+    assert!(head.starts_with("HTTP/1.1 200"), "locked out:\n{head}");
+    let refused = refused.expect("one client was given every filter");
+    assert!(refused.starts_with("HTTP/1.1 400"), "got:\n{refused}");
 }

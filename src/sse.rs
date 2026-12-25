@@ -73,7 +73,7 @@ pub async fn handle_sse_stream(
         return (StatusCode::NOT_FOUND, "Stream type not available").into_response();
     }
 
-    let (rx, filtered) = match state.subscribe_filtered(&params.filter) {
+    let (rx, filtered) = match state.subscribe_filtered(&params.filter, ip) {
         Ok(sub) => sub.into_receiver(),
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };

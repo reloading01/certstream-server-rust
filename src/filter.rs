@@ -6,7 +6,9 @@
 //! the same filter are served from one group, and the already-serialized
 //! payload is handed to the group rather than re-rendered per client.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -27,6 +29,10 @@ pub const MAX_TERMS_PER_FIELD: usize = 20;
 /// against every group, so this is the real cost ceiling of the feature.
 pub const MAX_GROUPS: usize = 64;
 
+/// Distinct filters one client may hold open, so that no single one can take
+/// every group. Generous, because an office behind NAT counts as one client.
+pub const MAX_GROUPS_PER_CLIENT: usize = 32;
+
 /// Buffer depth of a group's channel. Filtered streams are a fraction of the
 /// firehose, so a subscriber needs far less slack than on the main channel.
 const GROUP_BUFFER: usize = 256;
@@ -36,6 +42,7 @@ pub enum FilterError {
     TooManyTerms { field: &'static str, max: usize },
     EmptyTerm { field: &'static str },
     TooManyGroups,
+    TooManyForClient,
 }
 
 impl std::fmt::Display for FilterError {
@@ -48,6 +55,10 @@ impl std::fmt::Display for FilterError {
             Self::TooManyGroups => write!(
                 f,
                 "the server is already evaluating {MAX_GROUPS} distinct filters"
+            ),
+            Self::TooManyForClient => write!(
+                f,
+                "this address already has {MAX_GROUPS_PER_CLIENT} distinct filters open"
             ),
         }
     }
@@ -196,9 +207,30 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
+/// The client a subscription counts against [`MAX_GROUPS_PER_CLIENT`].
+///
+/// `None` for an address that is not public: that is the operator's own
+/// network, or a proxy missing from `trusted_proxies` that hides every client.
+fn limited_client(ip: IpAddr) -> Option<IpAddr> {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let local = v4.is_loopback() || v4.is_private() || v4.is_link_local();
+            (!local).then_some(IpAddr::V4(v4))
+        }
+        IpAddr::V6(v6) => {
+            let local = v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local();
+            // A single IPv6 client usually controls a whole /64.
+            let network = Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 64));
+            (!local).then_some(IpAddr::V6(network))
+        }
+    }
+}
+
 struct FilterGroup {
     filter: Filter,
     tx: broadcast::Sender<Arc<PreSerializedMessage>>,
+    /// One entry per open subscription, see [`limited_client`].
+    seats: Vec<Option<IpAddr>>,
     /// Raw certificates the dispatcher missed upstream of this group.
     ///
     /// A subscriber's own channel shows it what *it* dropped. It cannot show
@@ -217,11 +249,32 @@ struct HubInner {
 }
 
 /// A seat in a filter group: the group's channel, plus a view of what the
-/// dispatcher lost before it could match anything.
+/// dispatcher lost before it could match anything. Dropping the last seat
+/// closes the group.
 pub struct Subscription {
     pub rx: broadcast::Receiver<Arc<PreSerializedMessage>>,
     upstream_gap: Arc<AtomicU64>,
     seen_gap: u64,
+    hub: Arc<FilterHub>,
+    key: String,
+    client: Option<IpAddr>,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let mut inner = self.hub.inner.lock();
+        if let Entry::Occupied(mut group) = inner.groups.entry(std::mem::take(&mut self.key)) {
+            let seats = &mut group.get_mut().seats;
+            if let Some(seat) = seats.iter().position(|client| *client == self.client) {
+                seats.swap_remove(seat);
+            }
+            if seats.is_empty() {
+                debug!(filter = %group.key(), "closing empty filter group");
+                group.remove();
+            }
+        }
+        metrics::gauge!("certstream_filter_groups").set(inner.groups.len() as f64);
+    }
 }
 
 impl Subscription {
@@ -273,12 +326,23 @@ impl FilterHub {
 
     /// Join the group for `filter`, creating it (and the dispatcher) if this
     /// is the first subscriber for that exact filter.
-    pub fn subscribe(self: &Arc<Self>, filter: Filter) -> Result<Subscription, FilterError> {
+    pub fn subscribe(
+        self: &Arc<Self>,
+        filter: Filter,
+        ip: IpAddr,
+    ) -> Result<Subscription, FilterError> {
         let key = filter.key();
+        let client = limited_client(ip);
         let mut inner = self.inner.lock();
 
-        if !inner.groups.contains_key(&key) && inner.groups.len() >= MAX_GROUPS {
-            return Err(FilterError::TooManyGroups);
+        if !inner.groups.contains_key(&key) {
+            if inner.groups.len() >= MAX_GROUPS {
+                return Err(FilterError::TooManyGroups);
+            }
+            let held = inner.groups.values().filter(|g| g.seats.contains(&client));
+            if client.is_some() && held.count() >= MAX_GROUPS_PER_CLIENT {
+                return Err(FilterError::TooManyForClient);
+            }
         }
 
         let group = inner.groups.entry(key.clone()).or_insert_with(|| {
@@ -286,16 +350,22 @@ impl FilterHub {
             FilterGroup {
                 filter,
                 tx: broadcast::channel(GROUP_BUFFER).0,
+                seats: Vec::new(),
                 upstream_gap: Arc::new(AtomicU64::new(0)),
             }
         });
+        group.seats.push(client);
         let subscription = Subscription {
             rx: group.tx.subscribe(),
             // Seeded with the current value so a subscriber is only ever told
             // about gaps that happened while it was connected.
             upstream_gap: Arc::clone(&group.upstream_gap),
             seen_gap: group.upstream_gap.load(Ordering::Relaxed),
+            hub: Arc::clone(self),
+            key,
+            client,
         };
+        metrics::gauge!("certstream_filter_groups").set(inner.groups.len() as f64);
 
         self.active.store(true, Ordering::Relaxed);
         if !inner.dispatching {
@@ -317,7 +387,6 @@ impl FilterHub {
                 self.charge_groups(1);
                 error!("filter dispatcher panicked, continuing with the next message");
             }
-            metrics::gauge!("certstream_filter_groups").set(0.0);
             info!("filter dispatcher stopped");
         });
     }
@@ -345,14 +414,6 @@ impl FilterHub {
             };
 
             let mut inner = self.inner.lock();
-            inner.groups.retain(|key, group| {
-                let live = group.tx.receiver_count() > 0;
-                if !live {
-                    debug!(filter = %key, "closing empty filter group");
-                }
-                live
-            });
-
             if inner.groups.is_empty() {
                 inner.dispatching = false;
                 self.active.store(false, Ordering::Relaxed);
@@ -371,8 +432,6 @@ impl FilterHub {
                     }
                 }
             }
-
-            metrics::gauge!("certstream_filter_groups").set(inner.groups.len() as f64);
         }
     }
 }
@@ -381,6 +440,9 @@ impl FilterHub {
 mod tests {
     use super::*;
     use crate::models::Subject;
+    use std::net::Ipv4Addr;
+
+    const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
     fn leaf_with(domains: &[&str], issuer_cn: &str, issuer_o: &str) -> LeafCert {
         LeafCert {
@@ -543,11 +605,11 @@ mod tests {
         let (tx, _rx) = broadcast::channel(16);
         let hub = FilterHub::new(tx);
 
-        let _a = hub.subscribe(filter(Some("example.com"), None)).unwrap();
-        let _b = hub.subscribe(filter(Some("EXAMPLE.COM"), None)).unwrap();
+        let _a = hub.subscribe(filter(Some("example.com"), None), LOCAL).unwrap();
+        let _b = hub.subscribe(filter(Some("EXAMPLE.COM"), None), LOCAL).unwrap();
         assert_eq!(hub.group_count(), 1, "one predicate, one group");
 
-        let _c = hub.subscribe(filter(Some("other.org"), None)).unwrap();
+        let _c = hub.subscribe(filter(Some("other.org"), None), LOCAL).unwrap();
         assert_eq!(hub.group_count(), 2);
         assert!(hub.active());
     }
@@ -559,8 +621,8 @@ mod tests {
         let (tx, _rx) = broadcast::channel(16);
         let hub = FilterHub::new(tx);
 
-        let mut a = hub.subscribe(filter(Some("example.com"), None)).unwrap();
-        let mut b = hub.subscribe(filter(Some("other.org"), None)).unwrap();
+        let mut a = hub.subscribe(filter(Some("example.com"), None), LOCAL).unwrap();
+        let mut b = hub.subscribe(filter(Some("other.org"), None), LOCAL).unwrap();
         assert_eq!(a.take_upstream_gap(), 0);
         assert_eq!(b.take_upstream_gap(), 0);
 
@@ -582,13 +644,13 @@ mod tests {
         let (tx, _rx) = broadcast::channel(16);
         let hub = FilterHub::new(tx);
 
-        let mut first = hub.subscribe(filter(Some("example.com"), None)).unwrap();
+        let mut first = hub.subscribe(filter(Some("example.com"), None), LOCAL).unwrap();
         for group in hub.inner.lock().groups.values() {
             group.upstream_gap.fetch_add(5, Ordering::Relaxed);
         }
         assert_eq!(first.take_upstream_gap(), 5);
 
-        let mut late = hub.subscribe(filter(Some("example.com"), None)).unwrap();
+        let mut late = hub.subscribe(filter(Some("example.com"), None), LOCAL).unwrap();
         assert_eq!(late.take_upstream_gap(), 0);
     }
 
@@ -599,22 +661,26 @@ mod tests {
 
         let mut held = Vec::new();
         for i in 0..MAX_GROUPS {
-            held.push(hub.subscribe(filter(Some(&format!("d{i}.com")), None)).unwrap());
+            held.push(hub.subscribe(filter(Some(&format!("d{i}.com")), None), LOCAL).unwrap());
         }
-        let Err(err) = hub.subscribe(filter(Some("one.too.many.com"), None)) else {
+        let Err(err) = hub.subscribe(filter(Some("one.too.many.com"), None), LOCAL) else {
             panic!("the group ceiling must reject a new predicate");
         };
         assert_eq!(err, FilterError::TooManyGroups);
 
         // An existing group still accepts more subscribers at the ceiling.
-        assert!(hub.subscribe(filter(Some("d0.com"), None)).is_ok());
+        assert!(hub.subscribe(filter(Some("d0.com"), None), LOCAL).is_ok());
+
+        // A closed filter makes room at once, not at the next certificate.
+        held.pop();
+        assert!(hub.subscribe(filter(Some("one.too.many.com"), None), LOCAL).is_ok());
     }
 
     #[tokio::test]
     async fn a_name_outside_ascii_does_not_stop_the_dispatcher() {
         let (tx, _rx) = broadcast::channel(16);
         let hub = FilterHub::new(tx.clone());
-        let mut sub = hub.subscribe(filter(Some("example.com"), None)).unwrap();
+        let mut sub = hub.subscribe(filter(Some("example.com"), None), LOCAL).unwrap();
 
         tx.send(message(&["Stadtwerke Köln GmbH xx"])).unwrap();
         tokio::task::yield_now().await;
@@ -622,5 +688,30 @@ mod tests {
 
         let got = tokio::time::timeout(std::time::Duration::from_secs(2), sub.rx.recv()).await;
         assert!(got.is_ok(), "the subscriber stopped receiving");
+    }
+
+    #[tokio::test]
+    async fn filters_are_limited_per_client_not_per_address() {
+        let (tx, _rx) = broadcast::channel(16);
+        let hub = FilterHub::new(tx);
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+
+        let mut held = Vec::new();
+        for i in 0..MAX_GROUPS_PER_CLIENT {
+            // Another address of the same /64 each time.
+            let from = ip(&format!("2001:db8:0:1::{i:x}"));
+            held.push(hub.subscribe(filter(Some(&format!("d{i}.com")), None), from).unwrap());
+        }
+        let extra = || filter(Some("extra.com"), None);
+        let refusal = |from| hub.subscribe(extra(), ip(from)).err();
+        assert_eq!(refusal("2001:db8:0:1::ffff"), Some(FilterError::TooManyForClient));
+        assert_eq!(refusal("2001:db8:0:2::1"), None);
+        assert_eq!(refusal("203.0.113.9"), None);
+
+        // Sharing a filter somebody already has costs nothing.
+        assert!(hub.subscribe(filter(Some("d0.com"), None), ip("2001:db8:0:1::1")).is_ok());
+
+        held.pop();
+        assert_eq!(refusal("2001:db8:0:1::ffff"), None);
     }
 }

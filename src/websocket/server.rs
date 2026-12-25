@@ -106,9 +106,10 @@ impl AppState {
     pub fn subscribe_filtered(
         &self,
         params: &FilterParams,
+        ip: IpAddr,
     ) -> Result<Subscription, crate::filter::FilterError> {
         match Filter::parse(params.domain.as_deref(), params.issuer.as_deref())? {
-            Some(filter) => self.filters.subscribe(filter).map(Subscription::Filtered),
+            Some(filter) => self.filters.subscribe(filter, ip).map(Subscription::Filtered),
             None => Ok(Subscription::Firehose(self.tx.subscribe())),
         }
     }
@@ -263,7 +264,7 @@ fn upgrade_with_resume(
     };
     // Before the upgrade, so a rejected filter is an HTTP error the client
     // can read rather than an immediately-closed WebSocket.
-    let feed = match state.subscribe_filtered(params) {
+    let feed = match state.subscribe_filtered(params, ip) {
         // A filtered stream is a subset of the broadcast, so it cannot share
         // the compressed one.
         Ok(Subscription::Firehose(rx))
