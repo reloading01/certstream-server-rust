@@ -1023,15 +1023,13 @@ impl Default for StreamConfig {
     }
 }
 
-/// What to do when JetStream will not take a record — a full stream under
-/// `discard: new`, a broker that is down, or an acknowledgement that never
-/// arrives.
+/// What to do while the broker does not answer. A record the server refuses,
+/// because the stream is full, is given up on in either mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NatsOnFull {
-    /// Wait for room. The saved position stays behind the unstored record, so
-    /// a restart re-reads it. Slows ingest rather than losing data. Default,
-    /// because a durable output that quietly drops is not a durable output.
+    /// Retry until it does. The saved position stays behind the record, and
+    /// once the queue is full, ingest and the live stream wait too.
     #[default]
     Block,
     /// Give up on the record and keep reading. For a deployment that would
