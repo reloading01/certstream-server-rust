@@ -1,6 +1,8 @@
-# 24-hour soak override. Mounts the full-feature config + a state dir,
-# overrides healthcheck to also require an authenticated /api/stats hit
-# (so we detect auth-middleware regressions, not just /health alive).
+# 24-hour soak override. Mounts a full-feature config and a state dir.
+#
+# config.soak.yaml is not in the repository. Create it from config.example.yaml
+# with the API, SSE, rate limit and auth enabled, state_file set to
+# /var/lib/certstream/state.json, and the token soak/run-matrix.sh sends.
 #
 # Usage: docker compose -f docker-compose.yml -f docker-compose.soak.yml up -d
 

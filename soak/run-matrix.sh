@@ -2,6 +2,7 @@
 # Soak feature/endpoint matrix. Hits every public surface and asserts
 # auth/rate-limit/protocol behaviour. Run from repo root:
 #   bash soak/run-matrix.sh
+# Needs python3 with `websockets`, and a server started from docker-compose.soak.yml.
 # Exits non-zero on any failure.
 
 set -u  # don't -e — we want to keep going and tally failures.
@@ -96,17 +97,18 @@ DATA_CORS=$(curl -s -D - -o /dev/null \
 
 # ---- 8. WebSocket text-frame test (#4) ----
 echo "== WebSocket Text frames =="
-python3 - <<'PY' && ok "WS frames are Text + valid JSON" || fail "WS frame test failed"
+BASE="$BASE" python3 - <<'PY' && ok "WS frames are Text + valid JSON" || fail "WS frame test failed"
 import asyncio, json
 try:
     import websockets
 except ImportError:
-    print("websockets not installed — skipping", flush=True)
-    import sys; sys.exit(0)
+    raise SystemExit("python3 package 'websockets' is not installed")
+import os
+WS = os.environ["BASE"].replace("http", "ws", 1) + "/"
 async def main():
     headers = {"Authorization": "Bearer soak-token-please-rotate"}
     async with websockets.connect(
-        "ws://localhost:8080/",
+        WS,
         additional_headers=headers,
         ping_interval=None,
     ) as ws:
@@ -137,16 +139,7 @@ for _ in $(seq 1 300); do
     [[ $s == 429 ]] && TOTAL_429=$((TOTAL_429+1))
 done
 [[ $TOTAL_429 -gt 0 ]] && ok "rate limiter triggered ($TOTAL_429/$TOTAL_REQ got 429)" \
-                       || note "no 429s observed in $TOTAL_REQ rapid hits (limit may be set high)"
-
-# Skip the redundant second loop — single-tier means we already proved it.
-PREM_429=0
-for _ in $(seq 1 0); do
-    s=$(status -H 'Authorization: Bearer soak-premium-tier-token' "$BASE/api/logs")
-    [[ $s == 429 ]] && PREM_429=$((PREM_429+1))
-done
-[[ $PREM_429 == 0 ]] && ok "premium tier never 429'd in 80 hits" \
-                      || fail "premium tier 429'd $PREM_429/80 hits"
+                       || fail "no 429s observed in $TOTAL_REQ rapid hits"
 
 # ---- 11. Connection limiter (per-IP cap = 50) ----
 # Skipped: would need many parallel WS clients; covered indirectly by metrics.
@@ -178,8 +171,12 @@ note "for a full run: bash soak/measure.sh <seconds> <interval>"
 
 # ---- 14. No panics in logs ----
 echo "== log scan =="
-PANICS=$(docker logs certstream-soak 2>&1 | grep -c "panicked\|FATAL\|panic occurred" || true)
-[[ $PANICS == 0 ]] && ok "no panics in container log" || fail "$PANICS panic line(s) in log"
+if CONTAINER_LOG=$(docker logs certstream-soak 2>&1); then
+    PANICS=$(grep -c "panicked\|FATAL\|panic occurred" <<<"$CONTAINER_LOG" || true)
+    [[ $PANICS == 0 ]] && ok "no panics in container log" || fail "$PANICS panic line(s) in log"
+else
+    fail "could not read the certstream-soak container log"
+fi
 
 # ---- summary ----
 echo
