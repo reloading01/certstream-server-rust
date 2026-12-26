@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::fmt::Write;
 use std::net::IpAddr;
 use std::sync::Arc;
+use x509_parser::asn1_rs::{Any, Tag};
 use x509_parser::der_parser::oid;
 use x509_parser::extensions::ParsedExtension;
 use x509_parser::oid_registry::Oid;
@@ -341,6 +342,29 @@ fn parse_chain_from_bytes(
     chain
 }
 
+/// Issuers put both UTF-8 and Latin-1 in a T61String; UTF-8 is tried first.
+fn decode_name_value(value: &Any) -> Option<String> {
+    let bytes = value.data;
+    match value.tag() {
+        Tag::BmpString if bytes.len().is_multiple_of(2) => {
+            let units = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]));
+            char::decode_utf16(units).collect::<Result<_, _>>().ok()
+        }
+        Tag::UniversalString if bytes.len().is_multiple_of(4) => bytes
+            .chunks_exact(4)
+            .map(|c| char::from_u32(u32::from_be_bytes([c[0], c[1], c[2], c[3]])))
+            .collect(),
+        Tag::BmpString | Tag::UniversalString => None,
+        tag => match std::str::from_utf8(bytes) {
+            Ok(text) => Some(text.to_string()),
+            Err(_) if tag == Tag::T61String => Some(bytes.iter().map(|&b| b as char).collect()),
+            Err(_) => None,
+        },
+    }
+}
+
 /// Reads a DN by comparing attribute OIDs directly, rather than rendering
 /// each attribute to a string first.
 fn extract_name(name: &X509Name) -> Subject {
@@ -349,26 +373,21 @@ fn extract_name(name: &X509Name) -> Subject {
     for rdn in name.iter() {
         for attr in rdn.iter() {
             let oid = attr.attr_type();
-            let value = attr.attr_value();
-            let value_str = value
-                .as_str()
-                .ok()
-                .or_else(|| std::str::from_utf8(value.data).ok());
-            if let Some(value) = value_str {
+            if let Some(value) = decode_name_value(attr.attr_value()) {
                 if oid == &OID_CN {
-                    subject.cn = Some(value.to_string());
+                    subject.cn = Some(value);
                 } else if oid == &OID_C {
-                    subject.c = Some(value.to_string());
+                    subject.c = Some(value);
                 } else if oid == &OID_L {
-                    subject.l = Some(value.to_string());
+                    subject.l = Some(value);
                 } else if oid == &OID_ST {
-                    subject.st = Some(value.to_string());
+                    subject.st = Some(value);
                 } else if oid == &OID_O {
-                    subject.o = Some(value.to_string());
+                    subject.o = Some(value);
                 } else if oid == &OID_OU {
-                    subject.ou = Some(value.to_string());
+                    subject.ou = Some(value);
                 } else if oid == &OID_EMAIL {
-                    subject.email_address = Some(value.to_string());
+                    subject.email_address = Some(value);
                 }
             }
         }
@@ -781,6 +800,41 @@ mod tests {
 
         let issued = parse_certificate(&raw_cert(ECDSA_SHA256, &name, &[]), false).unwrap();
         assert!(!issued.extensions.ctl_poison_byte);
+    }
+
+    #[test]
+    fn name_attributes_are_decoded_by_their_string_type() {
+        let cn = |tag: u8, value: &[u8]| {
+            let name = [COMMON_NAME, &der(tag, value)].concat();
+            let cert = parse_certificate(&raw_cert(ECDSA_SHA256, &name, &[]), false).unwrap();
+            (cert.subject.cn, cert.all_domains.into_vec())
+        };
+        let decoded = |s: &str| (Some(s.to_string()), vec![s.to_string()]);
+        let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_be_bytes).collect() };
+
+        const UTF8: u8 = 0x0c;
+        const T61: u8 = 0x14;
+        const UNIVERSAL: u8 = 0x1c;
+        const BMP: u8 = 0x1e;
+        assert_eq!(cn(BMP, &utf16("a.test")), decoded("a.test"));
+        assert_eq!(cn(BMP, &utf16("Müller 𝄞")), decoded("Müller 𝄞"));
+        assert_eq!(cn(UNIVERSAL, b"\0\0\0a\0\x01\xd1\x1e"), decoded("a𝄞"));
+        assert_eq!(cn(T61, b"M\xfcller"), decoded("Müller"));
+        assert_eq!(cn(T61, "Müller".as_bytes()), decoded("Müller"));
+
+        for (tag, malformed) in [
+            (BMP, &b"\0a\0"[..]),
+            (BMP, b"\xd8\x00\0a"),
+            (UNIVERSAL, b"\0\0\0a\0"),
+            (UNIVERSAL, b"\0\x11\0\0"),
+            (UTF8, b"M\xfcller"),
+        ] {
+            assert_eq!(
+                cn(tag, malformed),
+                (None, vec![]),
+                "{tag:#x} {malformed:x?}"
+            );
+        }
     }
 
     #[test]
