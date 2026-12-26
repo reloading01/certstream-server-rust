@@ -1,7 +1,6 @@
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -102,17 +101,19 @@ impl StateManager {
     }
 
     fn load_from_file(&self, path: &str) -> Result<(), StateLoadError> {
-        if !Path::new(path).exists() {
-            debug!(path = %path, "state file does not exist, starting fresh");
-            return Ok(());
-        }
-
         let fail = |source: StateLoadCause| StateLoadError {
             path: path.to_string(),
             source,
         };
 
-        let content = fs::read_to_string(path).map_err(|e| fail(e.into()))?;
+        let content = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                debug!(path = %path, "state file does not exist, starting fresh");
+                return Ok(());
+            }
+            Err(e) => return Err(fail(e.into())),
+        };
         let state_file = serde_json::from_str::<StateFile>(&content).map_err(|e| fail(e.into()))?;
 
         for (log_url, state) in state_file.logs {
@@ -243,6 +244,8 @@ impl StateManager {
             .open(path)
             .await?;
         file.write_all(data).await?;
+        // `sync_all` drops the error of a write still under way.
+        file.flush().await?;
         file.sync_all().await?;
         Ok(())
     }
@@ -489,6 +492,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn a_file_in_an_unreadable_directory_is_not_a_first_run() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_state_path("unreadable_dir");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let path = format!("{dir}/state.json");
+        fs::write(&path, "{}").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = fs::read_to_string(&path).is_ok();
+        let loaded = StateManager::new(Some(path), StateRecovery::Fail);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        // Running as root defeats the permission bits.
+        assert!(readable || loaded.is_err());
+    }
+
+    #[test]
     fn test_load_valid_state_file() {
         let path = temp_state_path("valid_load");
         cleanup_file(&path);
@@ -598,7 +620,10 @@ mod tests {
 
         fs::remove_file(&path).unwrap();
         manager.save_if_dirty().await;
-        assert!(!Path::new(&path).exists(), "nothing is left to save");
+        assert!(
+            !std::path::Path::new(&path).exists(),
+            "nothing is left to save"
+        );
         cleanup_file(&path);
     }
 

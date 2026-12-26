@@ -564,3 +564,36 @@ async fn a_stopped_server_leaves_its_exact_position_in_the_state_file() {
     assert_eq!(saved["logs"][&log.url]["current_index"], 30, "{saved}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The new file is written next to the old one, and must not replace it when
+/// the disk had no room for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(unix)]
+async fn a_full_disk_leaves_the_last_saved_position() {
+    let dir = empty_dir("state-disk-full");
+    let log = FakeLog::start(30, u64::MAX).await;
+    let state = json!({"version": 1, "logs": {
+        &log.url: {"current_index": 5, "tree_size": 5, "last_success": 1}
+    }});
+    std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
+    log.reader(&dir);
+    let child = Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\"", BIN])
+        .current_dir(&dir)
+        .env("CERTSTREAM_CONFIG", dir.join("config.yaml"))
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("CERTSTREAM_HOST", "127.0.0.1")
+        .env("CERTSTREAM_PORT", pick_port().to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut server = ServerHandle(child);
+    log.is_asked_past(29).await;
+    signal("-TERM", server.0.id());
+    server.0.wait().unwrap();
+
+    let saved = std::fs::read_to_string(dir.join("state.json")).unwrap();
+    assert_eq!(saved, state.to_string());
+    let _ = std::fs::remove_dir_all(&dir);
+}
