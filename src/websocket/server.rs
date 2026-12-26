@@ -705,6 +705,7 @@ async fn handle_socket(
     // open, and the connection counter is poisoned. 10 s is a generous
     // upper bound: any healthy client drains tens of KB in <1 s.
     const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+    const CLOSE_WAIT: Duration = Duration::from_secs(5);
     let mut lag_window = LagWindow::new(std::time::Instant::now());
 
     // Helper: send with timeout. Returns false on send error OR timeout,
@@ -729,16 +730,13 @@ async fn handle_socket(
         send_with_deadline(&mut sender, gap_message(None, false), WRITE_TIMEOUT).await;
     }
 
+    let mut close = None;
     loop {
         tokio::select! {
             biased;
 
             _ = state.shutdown.cancelled() => {
-                let going_away = Message::Close(Some(CloseFrame {
-                    code: CloseCode::Away,
-                    reason: Utf8Bytes::from_static("server shutting down"),
-                }));
-                send_with_deadline(&mut sender, going_away, WRITE_TIMEOUT).await;
+                close = Some((CloseCode::Away, "server shutting down"));
                 break;
             }
 
@@ -753,11 +751,7 @@ async fn handle_socket(
                         last_pong = std::time::Instant::now();
                     }
                     Some(Err(WsError::Capacity(_))) => {
-                        let too_big = Message::Close(Some(CloseFrame {
-                            code: CloseCode::Size,
-                            reason: Utf8Bytes::from_static("message too large"),
-                        }));
-                        send_with_deadline(&mut sender, too_big, WRITE_TIMEOUT).await;
+                        close = Some((CloseCode::Size, "message too large"));
                         break;
                     }
                     Some(Ok(Message::Close(_))) => {
@@ -812,6 +806,7 @@ async fn handle_socket(
                             "client exceeded its drop budget, disconnecting"
                         );
                         metrics::counter!("certstream_ws_disconnect_lag").increment(1);
+                        close = Some((CloseCode::Policy, "too many messages missed"));
                         break;
                     }
                 }
@@ -830,6 +825,20 @@ async fn handle_socket(
                     }
                 }
             }
+        }
+    }
+
+    drop(feed);
+    if let Some((code, reason)) = close {
+        let frame = Message::Close(Some(CloseFrame {
+            code,
+            reason: Utf8Bytes::from_static(reason),
+        }));
+        if send_with_deadline(&mut sender, frame, WRITE_TIMEOUT).await {
+            // Closing with unread input resets the connection, and the client
+            // then loses what it had not read yet, this frame included.
+            let answered = async { while let Some(Ok(_)) = receiver.next().await {} };
+            let _ = timeout(CLOSE_WAIT, answered).await;
         }
     }
 

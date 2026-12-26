@@ -17,6 +17,7 @@ use certstream_server_rust::websocket::{AppState, ConnectionCounter, handle_lite
 use futures_util::StreamExt;
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error, Message, Utf8Bytes};
 use tokio_util::sync::CancellationToken;
 
@@ -269,21 +270,24 @@ async fn messages_that_expire_during_the_replay_count_as_lost() {
     buffer.push(102.0, &Utf8Bytes::from_static("after the gap"));
 
     let last = async {
-        let mut last = String::new();
+        let (mut last, mut close) = (String::new(), None);
         while let Some(Ok(msg)) = ws.next().await {
-            if let Message::Text(text) = msg {
-                last = text.to_string();
+            match msg {
+                Message::Text(text) => last = text.to_string(),
+                Message::Close(frame) => close = frame,
+                _ => {}
             }
         }
-        last
+        (last, close)
     };
-    let last = tokio::time::timeout(Duration::from_secs(5), last)
+    let (last, close) = tokio::time::timeout(Duration::from_secs(5), last)
         .await
         .expect("a client that lost over 1000 messages is disconnected");
     let gap: serde_json::Value = serde_json::from_str(&last).expect("the last message is a gap");
     assert_eq!(gap["message_type"], "gap");
     assert_eq!(gap["disconnecting"], true);
     assert!(gap["dropped"].as_u64().unwrap() >= 1000, "{gap}");
+    assert_eq!(close.map(|frame| frame.code), Some(CloseCode::Policy));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
