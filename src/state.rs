@@ -15,6 +15,9 @@ pub struct LogState {
     pub current_index: u64,
     pub tree_size: u64,
     pub last_success: i64,
+    /// Key hash of the log, which survives a change of its address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -46,6 +49,8 @@ pub enum StateLoadCause {
 pub struct StateManager {
     file_path: Option<String>,
     states: DashMap<String, LogState>,
+    /// The key hash behind each URL, also of logs that have no record yet.
+    log_ids: DashMap<String, String>,
     dirty: AtomicBool,
     /// Held for a whole save. The last save before exit has to wait for one in
     /// progress, which the runtime would otherwise drop between two steps.
@@ -68,6 +73,7 @@ impl StateManager {
         let manager = Arc::new(Self {
             file_path: file_path.clone(),
             states: DashMap::new(),
+            log_ids: DashMap::new(),
             dirty: AtomicBool::new(false),
             saving: tokio::sync::Mutex::new(()),
             ack_gate: arc_swap::ArcSwapOption::empty(),
@@ -108,6 +114,9 @@ impl StateManager {
             serde_json::from_str::<StateFile>(&content).map_err(|e| fail(e.into()))?;
 
         for (log_url, state) in state_file.logs {
+            if let Some(log_id) = &state.log_id {
+                self.log_ids.insert(log_url.clone(), log_id.clone());
+            }
             self.states.insert(log_url, state);
         }
         info!(
@@ -156,6 +165,27 @@ impl StateManager {
         self.states.get(log_url).map(|s| s.tree_size)
     }
 
+    /// Tie a URL to its log. Positions are keyed by URL, so a log listed under
+    /// a new one takes over the furthest position saved under its others.
+    pub fn identify(&self, log_url: &str, log_id: &str) {
+        self.log_ids.insert(log_url.to_string(), log_id.to_string());
+        let moved = self
+            .log_ids
+            .iter()
+            .filter(|entry| entry.value() == log_id && entry.key() != log_url)
+            .filter_map(|entry| {
+                let index = self.get_index(entry.key())?;
+                Some((index, self.get_tree_size(entry.key()).unwrap_or(index)))
+            })
+            .max();
+        if let Some((index, tree_size)) = moved
+            && self.get_index(log_url) < Some(index)
+        {
+            self.update_index(log_url, index, tree_size);
+            info!(log = %log_url, index, "resuming at the position saved under the log's other address");
+        }
+    }
+
     pub fn update_index(&self, log_url: &str, index: u64, tree_size: u64) {
         let now = chrono::Utc::now().timestamp();
         self.states.insert(
@@ -164,6 +194,8 @@ impl StateManager {
                 current_index: index,
                 tree_size,
                 last_success: now,
+                // `save_to_file` fills it in from `log_ids`.
+                log_id: None,
             },
         );
         self.dirty.store(true, Ordering::Relaxed);
@@ -212,6 +244,7 @@ impl StateManager {
             let read_index = state.current_index;
             state.current_index = self.savable_index(entry.key(), read_index);
             held_back |= state.current_index < read_index;
+            state.log_id = self.log_ids.get(entry.key()).map(|id| id.clone());
             logs.insert(entry.key().clone(), state);
         }
 
@@ -563,6 +596,67 @@ mod tests {
 
         acks.resume_at("log1", 2_000);
         assert_eq!(manager.get_index("log1"), Some(2_000));
+    }
+
+    #[tokio::test]
+    async fn a_log_keeps_its_position_when_its_address_changes_between_runs() {
+        let path = temp_state_path("moved_log");
+        cleanup_file(&path);
+        let first = StateManager::new(Some(path.clone()), StateRecovery::Fresh).unwrap();
+        first.identify("https://old.example", "id-a");
+        first.identify("https://other.example", "id-b");
+        first.update_index("https://old.example", 5_000, 6_000);
+        first.update_index("https://other.example", 9_000, 9_000);
+        first.save_if_dirty().await;
+
+        let second = StateManager::new(Some(path.clone()), StateRecovery::Fail).unwrap();
+        second.identify("https://new.example", "id-a");
+        assert_eq!(second.get_index("https://new.example"), Some(5_000));
+        assert_eq!(second.get_tree_size("https://new.example"), Some(6_000));
+
+        // Moving back finds the older record of the first address.
+        second.update_index("https://new.example", 7_000, 7_500);
+        second.identify("https://old.example", "id-a");
+        assert_eq!(second.get_index("https://old.example"), Some(7_000));
+        // A record that is ahead stays.
+        second.update_index("https://old.example", 7_100, 7_500);
+        second.identify("https://old.example", "id-a");
+        assert_eq!(second.get_index("https://old.example"), Some(7_100));
+
+        second.identify("https://unseen.example", "id-c");
+        assert_eq!(second.get_index("https://unseen.example"), None);
+        cleanup_file(&path);
+    }
+
+    /// An older release has to be able to read the file after a downgrade.
+    #[tokio::test]
+    async fn log_ids_do_not_break_older_state_files_or_releases() {
+        #[derive(Deserialize)]
+        struct OldLogState {
+            current_index: u64,
+        }
+        #[derive(Deserialize)]
+        struct OldStateFile {
+            logs: std::collections::HashMap<String, OldLogState>,
+        }
+        let path = temp_state_path("old_reader");
+        cleanup_file(&path);
+        // Written by a release that did not record ids; this log stays silent.
+        let content = r#"{"version":1,"logs":{"https://log.example":
+            {"current_index":42,"tree_size":50,"last_success":1700000000}}}"#;
+        fs::write(&path, content).unwrap();
+        let manager = StateManager::new(Some(path.clone()), StateRecovery::Fail).unwrap();
+        manager.identify("https://log.example", "id-a");
+        manager.update_index("https://plain.example", 7, 8);
+        manager.save_if_dirty().await;
+
+        let content = fs::read_to_string(&path).unwrap();
+        let old: OldStateFile = serde_json::from_str(&content).unwrap();
+        assert_eq!(old.logs["https://log.example"].current_index, 42);
+        let raw: serde_json::Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(raw["logs"]["https://log.example"]["log_id"], "id-a");
+        assert!(raw["logs"]["https://plain.example"].get("log_id").is_none());
+        cleanup_file(&path);
     }
 
     #[test]

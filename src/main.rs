@@ -1228,11 +1228,6 @@ fn spawn_pool(
             info!(log = %old.name, from = %old.url, to = %url, "log has a new address, following it");
             old.cancel.cancel();
             log_tracker.deregister(&old.url);
-            // Positions are keyed by URL.
-            if let Some(index) = ctx.state_manager.get_index(&old.url) {
-                let tree_size = ctx.state_manager.get_tree_size(&old.url).unwrap_or(index);
-                ctx.state_manager.update_index(&url, index, tree_size);
-            }
         }
     }
 
@@ -1264,6 +1259,9 @@ fn spawn_pool(
             log.normalized_url(),
             log.operator_name().to_string(),
         );
+        if let Some(id) = log.log_id.as_deref().filter(|id| !id.is_empty()) {
+            ctx.state_manager.identify(&log.normalized_url(), id);
+        }
     }
 
     let count = fresh.len();
@@ -1899,6 +1897,22 @@ mod tests {
         manager.update(on);
         assert_eq!(status(&router, "/api/stats", &token).await, 200);
         assert_eq!(status(&router, "/api/stats", &token).await, 429);
+    }
+
+    /// The address changed while the server was down, so no running watcher
+    /// remembers the old one.
+    #[tokio::test]
+    async fn a_log_whose_address_changed_while_down_resumes_at_its_position() {
+        let net = FakeNet::start().await;
+        net.reply("/new/ct/v1/get-sth", 200, r#"{"tree_size":20000}"#);
+        net.sign("usable", FakeNet::list(&[("a", net.url("new"))]));
+        let rig = Rig::new(&net, "");
+        let state = &rig.ctx.state_manager;
+        state.identify(&net.url("old"), "id-a");
+        state.update_index(&net.url("old"), 5_000, 20_000);
+
+        rig.boot().await;
+        assert_eq!(state.get_index(&net.url("new")), Some(5_000));
     }
 
     /// A log's identity across refreshes is its key hash, not its URL: an
