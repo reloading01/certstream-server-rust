@@ -39,6 +39,31 @@ pub enum CatalogFetchError {
         #[source]
         source: reqwest::Error,
     },
+    #[error("failed to read {what}: {reason}")]
+    Body { what: &'static str, reason: String },
+}
+
+/// Limit for one list, after decompression.
+const MAX_LIST_BYTES: usize = 8 * 1024 * 1024;
+
+async fn get(
+    client: &Client,
+    url: &str,
+    what: &'static str,
+    limit: usize,
+) -> Result<bytes::Bytes, CatalogFetchError> {
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|source| CatalogFetchError::Http { what, source })?;
+    super::read_body(resp, limit)
+        .await
+        .map_err(|e| CatalogFetchError::Body {
+            what,
+            reason: e.to_string(),
+        })
 }
 
 /// A CT Log Catalog Source: where to fetch it, how to authenticate it, and its
@@ -94,42 +119,15 @@ pub async fn fetch_and_verify(
     client: &Client,
     cat: &dyn SignedCatalog,
 ) -> Result<CatalogFetch, CatalogFetchError> {
-    let raw_bytes = client
-        .get(cat.list_url())
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|source| CatalogFetchError::Http {
-            what: "log list",
-            source,
-        })?
-        .bytes()
-        .await
-        .map_err(|source| CatalogFetchError::Http {
-            what: "log list body",
-            source,
-        })?
+    let raw_bytes = get(client, cat.list_url(), "log list", MAX_LIST_BYTES)
+        .await?
         .to_vec();
 
     let (verified, verifier_present) = match cat.sig_url() {
         // Documented unverified source: nothing to verify.
         None => (false, false),
         Some(sig_url) => {
-            let sig = client
-                .get(sig_url)
-                .send()
-                .await
-                .and_then(|r| r.error_for_status())
-                .map_err(|source| CatalogFetchError::Http {
-                    what: "signature",
-                    source,
-                })?
-                .bytes()
-                .await
-                .map_err(|source| CatalogFetchError::Http {
-                    what: "signature body",
-                    source,
-                })?;
+            let sig = get(client, sig_url, "signature", super::MAX_SMALL_BODY_BYTES).await?;
             match cat.verify(&raw_bytes, &sig) {
                 Ok(()) => (true, true),
                 Err(e) => {
@@ -264,5 +262,58 @@ mod tests {
         let mut ov = std::collections::HashMap::new();
         ov.insert("google_v3_all".to_string(), true);
         assert!(effective_runtime_authoritative(&g, &verified, &ov));
+    }
+
+    struct Local {
+        list: &'static str,
+        sig: Option<&'static str>,
+    }
+
+    impl SignedCatalog for Local {
+        fn name(&self) -> &'static str {
+            "local"
+        }
+        fn code_default_runtime_authoritative(&self) -> bool {
+            true
+        }
+        fn list_url(&self) -> &'static str {
+            self.list
+        }
+        fn sig_url(&self) -> Option<&'static str> {
+            self.sig
+        }
+        fn expected_key_fingerprint(&self) -> Option<&'static str> {
+            None
+        }
+        fn verify(&self, _: &[u8], _: &[u8]) -> Result<(), VerifyError> {
+            Ok(())
+        }
+    }
+
+    /// 32 MiB of blanks arrive as about 32 KB.
+    #[tokio::test]
+    async fn a_response_that_unpacks_past_its_limit_is_refused() {
+        use std::io::Write;
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(&vec![b' '; 32 * 1024 * 1024]).unwrap();
+        let bomb = gzip.finish().unwrap();
+        let bomb = move || async move { ([("content-encoding", "gzip")], bomb) };
+        let app = axum::Router::new()
+            .route("/bomb", axum::routing::get(bomb))
+            .route("/list", axum::routing::get(|| async { "{}" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let bomb: &'static str = format!("{base}/bomb").leak();
+        let list: &'static str = format!("{base}/list").leak();
+        for (list, sig, refused) in [
+            (bomb, None, true),
+            (list, Some(bomb), true),
+            (list, Some(list), false),
+        ] {
+            let fetched = fetch_and_verify(&Client::new(), &Local { list, sig }).await;
+            assert_eq!(fetched.is_err(), refused, "list {list}, signature {sig:?}");
+        }
     }
 }
