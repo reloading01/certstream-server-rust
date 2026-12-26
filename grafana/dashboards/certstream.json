@@ -355,7 +355,7 @@
       "type": "stat",
       "targets": [
         {
-          "expr": "certstream_worker_panics or vector(0)",
+          "expr": "sum(certstream_worker_panics) or vector(0)",
           "legendFormat": "",
           "refId": "A"
         }
@@ -440,7 +440,7 @@
             "axisLabel": "certs/sec",
             "drawStyle": "bars",
             "fillOpacity": 80,
-            "gradientMode": "scheme",
+            "gradientMode": "none",
             "lineWidth": 0,
             "stacking": {
               "group": "A",
@@ -612,7 +612,7 @@
             "axisLabel": "certs/sec",
             "drawStyle": "line",
             "fillOpacity": 20,
-            "gradientMode": "scheme",
+            "gradientMode": "opacity",
             "lineInterpolation": "smooth",
             "lineWidth": 2,
             "showPoints": "never",
@@ -706,7 +706,7 @@
             "axisBorderShow": false,
             "drawStyle": "line",
             "fillOpacity": 10,
-            "gradientMode": "scheme",
+            "gradientMode": "opacity",
             "lineInterpolation": "smooth",
             "lineWidth": 2,
             "showPoints": "never"
@@ -774,7 +774,7 @@
             "axisLabel": "connections",
             "drawStyle": "line",
             "fillOpacity": 30,
-            "gradientMode": "scheme",
+            "gradientMode": "opacity",
             "lineInterpolation": "smooth",
             "lineWidth": 2,
             "showPoints": "never",
@@ -913,7 +913,7 @@
             "axisBorderShow": false,
             "drawStyle": "line",
             "fillOpacity": 10,
-            "gradientMode": "scheme",
+            "gradientMode": "opacity",
             "lineInterpolation": "smooth",
             "lineWidth": 2,
             "showPoints": "never"
@@ -994,7 +994,7 @@
             "axisBorderShow": false,
             "drawStyle": "line",
             "fillOpacity": 20,
-            "gradientMode": "scheme",
+            "gradientMode": "opacity",
             "lineInterpolation": "smooth",
             "lineWidth": 2,
             "showPoints": "never"
@@ -1048,7 +1048,7 @@
             "axisBorderShow": false,
             "drawStyle": "line",
             "fillOpacity": 20,
-            "gradientMode": "scheme",
+            "gradientMode": "opacity",
             "lineInterpolation": "smooth",
             "lineWidth": 2,
             "showPoints": "never"
@@ -1102,7 +1102,7 @@
             "axisBorderShow": false,
             "drawStyle": "line",
             "fillOpacity": 20,
-            "gradientMode": "scheme",
+            "gradientMode": "opacity",
             "lineInterpolation": "smooth",
             "lineWidth": 2,
             "showPoints": "never"
@@ -1178,7 +1178,7 @@
             "axisBorderShow": false,
             "drawStyle": "line",
             "fillOpacity": 20,
-            "gradientMode": "scheme",
+            "gradientMode": "opacity",
             "lineInterpolation": "smooth",
             "lineWidth": 2,
             "showPoints": "never"
@@ -1230,7 +1230,7 @@
             "axisBorderShow": false,
             "drawStyle": "line",
             "fillOpacity": 20,
-            "gradientMode": "scheme",
+            "gradientMode": "opacity",
             "lineInterpolation": "smooth",
             "lineWidth": 2,
             "showPoints": "never"
@@ -1292,7 +1292,7 @@
             "axisBorderShow": false,
             "drawStyle": "line",
             "fillOpacity": 10,
-            "gradientMode": "scheme",
+            "gradientMode": "opacity",
             "lineInterpolation": "smooth",
             "lineWidth": 2,
             "showPoints": "never"
@@ -1362,7 +1362,7 @@
             "axisBorderShow": false,
             "drawStyle": "line",
             "fillOpacity": 20,
-            "gradientMode": "scheme",
+            "gradientMode": "opacity",
             "lineInterpolation": "smooth",
             "lineWidth": 2,
             "showPoints": "never"
@@ -1425,7 +1425,7 @@
             "axisBorderShow": false,
             "drawStyle": "line",
             "fillOpacity": 20,
-            "gradientMode": "scheme",
+            "gradientMode": "opacity",
             "lineInterpolation": "smooth",
             "lineWidth": 2,
             "showPoints": "never"
@@ -1483,7 +1483,7 @@
             "axisBorderShow": false,
             "drawStyle": "line",
             "fillOpacity": 20,
-            "gradientMode": "scheme",
+            "gradientMode": "opacity",
             "lineInterpolation": "smooth",
             "lineWidth": 2,
             "showPoints": "never"
@@ -1553,7 +1553,7 @@
             "axisBorderShow": false,
             "drawStyle": "line",
             "fillOpacity": 20,
-            "gradientMode": "scheme",
+            "gradientMode": "opacity",
             "lineInterpolation": "smooth",
             "lineWidth": 2,
             "showPoints": "never"
@@ -1575,7 +1575,9 @@
             "lastNotNull"
           ],
           "displayMode": "table",
-          "placement": "bottom"
+          "placement": "bottom",
+          "sortBy": "Last *",
+          "sortDesc": true
         },
         "tooltip": {
           "mode": "multi"
@@ -1606,7 +1608,7 @@
             "axisBorderShow": false,
             "drawStyle": "line",
             "fillOpacity": 20,
-            "gradientMode": "scheme",
+            "gradientMode": "opacity",
             "lineInterpolation": "smooth",
             "lineWidth": 2,
             "showPoints": "never"
@@ -1638,7 +1640,7 @@
       "type": "timeseries",
       "targets": [
         {
-          "expr": "count(certstream_ct_log_lag_entries > 5000)",
+          "expr": "count(certstream_ct_log_lag_entries > 5000) or vector(0)",
           "legendFormat": "logs",
           "refId": "A"
         }
@@ -1658,7 +1660,7 @@
             "axisBorderShow": false,
             "drawStyle": "line",
             "fillOpacity": 20,
-            "gradientMode": "scheme",
+            "gradientMode": "opacity",
             "lineInterpolation": "smooth",
             "lineWidth": 2,
             "showPoints": "never"
@@ -1680,7 +1682,9 @@
             "lastNotNull"
           ],
           "displayMode": "table",
-          "placement": "bottom"
+          "placement": "bottom",
+          "sortBy": "Last *",
+          "sortDesc": true
         },
         "tooltip": {
           "mode": "multi"
@@ -1711,7 +1715,7 @@
             "axisBorderShow": false,
             "drawStyle": "line",
             "fillOpacity": 20,
-            "gradientMode": "scheme",
+            "gradientMode": "opacity",
             "lineInterpolation": "smooth",
             "lineWidth": 2,
             "showPoints": "never"
@@ -1776,7 +1780,7 @@
             "axisBorderShow": false,
             "drawStyle": "line",
             "fillOpacity": 20,
-            "gradientMode": "scheme",
+            "gradientMode": "opacity",
             "lineInterpolation": "smooth",
             "lineWidth": 2,
             "showPoints": "never"
@@ -1834,7 +1838,7 @@
             "axisBorderShow": false,
             "drawStyle": "line",
             "fillOpacity": 20,
-            "gradientMode": "scheme",
+            "gradientMode": "opacity",
             "lineInterpolation": "smooth",
             "lineWidth": 2,
             "showPoints": "never"
