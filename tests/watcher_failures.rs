@@ -140,6 +140,24 @@ fn checkpoint(host: &str, tree_size: u64) -> String {
     )
 }
 
+/// `count` x509 entries with an unparseable certificate of `cert_len` bytes.
+fn data_tile(count: usize, cert_len: usize) -> Vec<u8> {
+    data_tile_with_chain(count, cert_len, &[])
+}
+
+fn data_tile_with_chain(count: usize, cert_len: usize, chain: &[[u8; 32]]) -> Vec<u8> {
+    let mut tile = Vec::new();
+    for _ in 0..count {
+        tile.extend_from_slice(&[0; 10]);
+        tile.extend_from_slice(&(cert_len as u32).to_be_bytes()[1..]);
+        tile.resize(tile.len() + cert_len, 1);
+        tile.extend_from_slice(&[0; 2]);
+        tile.extend_from_slice(&(chain.len() as u16 * 32).to_be_bytes());
+        tile.extend_from_slice(chain.as_flattened());
+    }
+    tile
+}
+
 /// First and last index a get-entries path asks for.
 fn range(path: &str) -> (u64, u64) {
     let query = path.split_once("start=").unwrap().1;
@@ -359,4 +377,21 @@ async fn an_error_page_that_parses_is_not_a_head() {
     .await;
     let watch = Watch::start(Kind::Rfc6962, &log, None, CtLogConfig::default());
     watch.reaches(500, 10).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tile_that_never_decodes_turns_the_log_unhealthy() {
+    let log = FakeLog::start(|host| {
+        move |_, path: &str| match path {
+            "/checkpoint" => Kind::StaticCt.head(&host, 2560),
+            "/tile/data/002" => Reply::ok(vec![0xff; 5000]),
+            _ => Reply::ok(data_tile(256, 4)),
+        }
+    })
+    .await;
+    let watch = Watch::start(Kind::StaticCt, &log, Some(0), CtLogConfig::default());
+    secs(60).await;
+    println!("{} requests in 60 s", log.times("").len());
+    assert_eq!(watch.index(), 512);
+    assert_eq!(watch.status().status, "unhealthy");
 }

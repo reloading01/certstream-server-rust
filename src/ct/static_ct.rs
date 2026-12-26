@@ -1401,7 +1401,6 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                                 if was_unhealthy {
                                     info!(log = %log.description, "health check passed (static CT), resuming");
                                 }
-                                health.record_success(config.healthy_threshold);
                                 last_checkpoint_root = cp.root_hash.clone();
                                 cp.tree_size
                             }
@@ -1679,7 +1678,6 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                 }
             };
 
-            health.record_success(config.healthy_threshold);
             counter_tiles.increment(1);
 
             if want_names {
@@ -1716,6 +1714,7 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                     sleep(health.get_backoff()).await;
                     break 'tile_loop;
                 }
+                health.record_success(config.healthy_threshold);
 
                 // `skip` counts entry slots, so the parser has to keep an
                 // empty slot for every line it could not use.
@@ -1864,6 +1863,10 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                     }
                 }
             }
+
+            // Only now: a tile that downloads fine and cannot be used would clear
+            // its own failures on every retry.
+            health.record_success(config.healthy_threshold);
 
             let offset_in_tile = if current_index > tile_start_index {
                 (current_index - tile_start_index) as usize
