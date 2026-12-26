@@ -449,32 +449,41 @@ fn parse_extensions<'cert>(
     // Spills to heap transparently for high-SAN certs.
     let mut san_parts: SmallVec<[String; 4]> = SmallVec::new();
 
-    for extension in cert.extensions() {
-        match extension.parsed_extension() {
-            // SAN must always run (it feeds `all_domains` for domains_only).
-            // Display strings inside the loop are gated.
-            ParsedExtension::SubjectAlternativeName(san) => {
-                for name in &san.general_names {
-                    match name {
-                        GeneralName::DNSName(dns) => {
-                            if seen_domains.insert(*dns) {
-                                all_domains.push(dns.to_string());
-                            }
-                            if with_display_strings {
-                                push_formatted(&mut san_parts, format_args!("DNS:{}", dns));
-                            }
-                        }
-                        GeneralName::RFC822Name(email) if with_display_strings => {
-                            push_formatted(&mut san_parts, format_args!("email:{}", email));
-                        }
-                        GeneralName::IPAddress(ip_bytes) if with_display_strings => {
-                            if let Some(ip) = parse_ip_address(ip_bytes) {
-                                push_formatted(&mut san_parts, format_args!("IP Address:{}", ip));
-                            }
-                        }
-                        _ => {}
+    // SAN must always run (it feeds `all_domains` for domains_only).
+    // Display strings inside the loop are gated.
+    let mut add_san = |names: &[GeneralName<'cert>], mut malformed: bool| {
+        for name in names {
+            match name {
+                GeneralName::DNSName(dns) => {
+                    if seen_domains.insert(*dns) {
+                        all_domains.push(dns.to_string());
+                    }
+                    if with_display_strings {
+                        push_formatted(&mut san_parts, format_args!("DNS:{}", dns));
                     }
                 }
+                GeneralName::RFC822Name(email) if with_display_strings => {
+                    push_formatted(&mut san_parts, format_args!("email:{}", email));
+                }
+                GeneralName::IPAddress(ip_bytes) if with_display_strings => {
+                    if let Some(ip) = parse_ip_address(ip_bytes) {
+                        push_formatted(&mut san_parts, format_args!("IP Address:{}", ip));
+                    }
+                }
+                GeneralName::Invalid(..) => malformed = true,
+                _ => {}
+            }
+        }
+        if malformed {
+            metrics::counter!("certstream_malformed_san_total").increment(1);
+        }
+    };
+
+    for extension in cert.extensions() {
+        match extension.parsed_extension() {
+            ParsedExtension::SubjectAlternativeName(san) => add_san(&san.general_names, false),
+            ParsedExtension::ParseError { .. } if extension.oid == OID_X509_EXT_SAN => {
+                add_san(&read_general_names(extension.value), true);
             }
             // All remaining extension types are display-only — skip when
             // the caller has signalled no display strings are needed.
@@ -536,6 +545,21 @@ fn parse_extensions<'cert>(
     }
 
     ext
+}
+
+/// Names of a SAN that does not parse as a whole, up to the first element
+/// whose length is broken. An element that is not a GeneralName is skipped.
+fn read_general_names(extension_value: &[u8]) -> Vec<GeneralName<'_>> {
+    let mut names = Vec::new();
+    let mut rest = match Any::from_der(extension_value) {
+        Ok((_, value)) if value.tag() == Tag::Sequence => value.data,
+        _ => return names,
+    };
+    while let Ok((after, element)) = Any::from_der(rest) {
+        names.extend(GeneralName::try_from(element));
+        rest = after;
+    }
+    names
 }
 
 fn parse_ip_address(bytes: &[u8]) -> Option<String> {
@@ -719,6 +743,7 @@ fn extended_key_usage_to_string(eku: &ExtendedKeyUsage) -> String {
     parts.join(", ")
 }
 
+const OID_X509_EXT_SAN: Oid<'static> = oid!(2.5.29.17);
 const OID_X509_EXT_CT_POISON: Oid<'static> = oid!(1.3.6.1.4.1.11129.2.4.3);
 
 #[cfg(test)]
@@ -881,6 +906,58 @@ mod tests {
         assert_eq!(signature_algorithm(&der(0x30, &[])), "sha1, rsa-pss");
         assert_eq!(signature_algorithm(&hash(b"\x2a\x03")), "unknown");
         assert_eq!(signature_algorithm(&[]), "unknown");
+    }
+
+    #[test]
+    fn a_malformed_san_keeps_its_readable_names_and_is_counted() {
+        const SAN: &[u8] = b"\x55\x1d\x11";
+        const DNS: u8 = 0x82;
+        let good = |name: &[u8]| der(DNS, name);
+        let (a, b) = (good(b"a.test"), good(b"b.test"));
+        let parse = |san: &[u8]| {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let name = [COMMON_NAME, &der(0x0c, b"")].concat();
+            let der = raw_cert(ECDSA_SHA256, &name, &[(SAN, san)]);
+            let cert =
+                metrics::with_local_recorder(&recorder, || parse_certificate(&der, false).unwrap());
+            let counted = recorder
+                .handle()
+                .render()
+                .contains("certstream_malformed_san_total 1");
+            (
+                cert.all_domains.into_vec(),
+                cert.extensions.subject_alt_name.unwrap_or_default(),
+                counted,
+            )
+        };
+        let names = |domains: &[&str], san: &str, counted: bool| {
+            let domains: Vec<String> = domains.iter().map(|d| d.to_string()).collect();
+            (domains, san.to_string(), counted)
+        };
+        let both = |counted| names(&["a.test", "b.test"], "DNS:a.test, DNS:b.test", counted);
+        let first = names(&["a.test"], "DNS:a.test", true);
+
+        assert_eq!(parse(&der(0x30, &[&a[..], &b].concat())), both(false));
+
+        // An element that is not a GeneralName, between two that are.
+        let foreign = der(0x16, b"x.test");
+        assert_eq!(
+            parse(&der(0x30, &[&a[..], &foreign, &b].concat())),
+            both(true)
+        );
+        let latin1 = good(b"m\xfc.test");
+        assert_eq!(
+            parse(&der(0x30, &[&a[..], &latin1, &b].concat())),
+            both(true)
+        );
+
+        let overrun = [&a[..], &[DNS, 0x40], b"b.test"].concat();
+        assert_eq!(parse(&der(0x30, &overrun)), first);
+        assert_eq!(parse(&der(0x30, &[&a[..], &[DNS]].concat())), first);
+
+        for unreadable in [&b""[..], b"\x30", b"\x30\x84\xff\xff\xff\xff", b"\x04\x01a"] {
+            assert_eq!(parse(unreadable), names(&[], "", true), "{unreadable:x?}");
+        }
     }
 
     #[test]
