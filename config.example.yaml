@@ -78,7 +78,8 @@ ct_log:
   # reads every entry however long it takes. Minimums: 10000 entries, 300 s.
   # The seconds limit is the age of the newest entry read, so it includes the
   # age of the log's own tree head (one to two minutes for most RFC 6962 logs).
-  # A log that was offline for longer than the limit skips the gap on restart.
+  # On a restart the entries limit skips the gap at once. The seconds limit
+  # counts from the start, so the gap is read for that long before the skip.
   # With nats.enabled the skipped range is settled in the acknowledged
   # position, which moves over it once the records read before the jump are
   # stored; nothing in the range is published.
