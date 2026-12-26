@@ -71,3 +71,19 @@ fn round_trips_a_self_signed_cert() {
     assert!(fp.chars().all(|c| c.is_ascii_hexdigit() || c == ':'));
     assert_eq!(fp.matches(':').count(), 19);
 }
+
+#[test]
+fn corrupted_certificates_never_panic() {
+    let params = rcgen::CertificateParams::new(vec!["a.test".into(), "192.0.2.1".into()]).unwrap();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let der = params.self_signed(&key).unwrap().der().to_vec();
+
+    for i in 0..der.len() {
+        assert!(parse_certificate(&der[..i], true).is_none(), "cut at {i}");
+        for value in [0x00, 0x7f, 0x80, 0x84, 0xff, der[i] ^ 1] {
+            let mut corrupted = der.clone();
+            corrupted[i] = value;
+            let _ = parse_certificate(&corrupted, true);
+        }
+    }
+}
