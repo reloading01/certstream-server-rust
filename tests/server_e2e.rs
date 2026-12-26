@@ -501,3 +501,44 @@ async fn a_stopped_backfill_keeps_what_it_read() {
     assert_eq!(output.status.code(), Some(1));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A server stopped before its first periodic save has the position only in
+/// memory, and the next start would read those entries again or skip past them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(unix)]
+async fn a_stopped_server_leaves_its_exact_position_in_the_state_file() {
+    let dir = empty_dir("state-on-exit");
+    let log = FakeLog::start(30, u64::MAX).await;
+    let port = pick_port();
+    let child = log
+        .reader(&dir)
+        .env("CERTSTREAM_HOST", "127.0.0.1")
+        .env("CERTSTREAM_PORT", port.to_string())
+        .env("CERTSTREAM_API_ENABLED", "true")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut server = ServerHandle(child);
+    let client = reqwest::Client::new();
+    assert!(wait_until_healthy(&client, port, Duration::from_secs(15)).await);
+
+    let start = Instant::now();
+    loop {
+        let url = format!("http://127.0.0.1:{port}/api/logs");
+        let body = client.get(url).send().await.unwrap().text().await.unwrap();
+        let logs: Value = serde_json::from_str(&body).unwrap();
+        if logs["logs"][0]["current_index"] == 30 {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15), "{body}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    signal("-TERM", server.0.id());
+    assert_eq!(server.0.wait().unwrap().code(), Some(0));
+
+    let saved = std::fs::read_to_string(dir.join("state.json")).unwrap();
+    let saved: Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(saved["logs"][&log.url]["current_index"], 30, "{saved}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
