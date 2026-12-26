@@ -23,6 +23,8 @@ pub struct ResumeBuffer {
 struct Inner {
     next_seq: u64,
     bytes: usize,
+    /// Latest `seen` among the entries dropped so far.
+    newest_dropped: Option<f64>,
     entries: VecDeque<Entry>,
 }
 
@@ -85,7 +87,9 @@ impl ResumeBuffer {
         while let Some(oldest) = inner.entries.front()
             && (inner.bytes > MAX_BYTES || now.duration_since(oldest.at) > self.retain)
         {
-            inner.bytes -= oldest.payload.len();
+            let (len, seen) = (oldest.payload.len(), oldest.seen);
+            inner.bytes -= len;
+            inner.newest_dropped = Some(inner.newest_dropped.map_or(seen, |s| s.max(seen)));
             inner.entries.pop_front();
         }
         metrics::gauge!("certstream_ws_resume_buffer_bytes").set(inner.bytes as f64);
@@ -99,7 +103,8 @@ impl ResumeBuffer {
         let first = inner.entries.iter().position(|entry| entry.seen >= since);
         let mut batch = inner.batch(first.unwrap_or(inner.entries.len()));
         let oldest = inner.entries.front();
-        batch.start_missing = !oldest.is_some_and(|entry| entry.seen <= since);
+        batch.start_missing = !oldest.is_some_and(|entry| entry.seen <= since)
+            || inner.newest_dropped.is_some_and(|seen| since <= seen);
         batch
     }
 
@@ -219,6 +224,25 @@ mod tests {
         // The oldest six went first.
         assert!(buf.since(105.0).start_missing);
         assert!(!buf.since(106.0).start_missing);
+    }
+
+    /// `seen` has millisecond resolution, so the message a client saw last can
+    /// share its stamp with messages that are already gone.
+    #[test]
+    fn dropped_messages_count_as_missing_when_their_stamp_is_still_buffered() {
+        let buf = ResumeBuffer::new(3600).unwrap();
+        for _ in 0..70 {
+            buf.push(100.0, &"x".repeat(1 << 20).into());
+        }
+        assert!(buf.since(100.0).start_missing);
+
+        // The clock is set back while messages are being dropped.
+        let start = Instant::now();
+        let buf = ResumeBuffer::new(10).unwrap();
+        buf.push_at(start, 1000.0, &text("gone"));
+        buf.push_at(start + Duration::from_secs(11), 400.0, &text("kept"));
+        assert!(buf.since(1000.0).start_missing);
+        assert!(!buf.since(1000.1).start_missing);
     }
 
     #[test]
