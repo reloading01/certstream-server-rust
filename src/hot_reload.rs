@@ -5,6 +5,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::config::{
+    Config,
     AuthConfig, ConnectionLimitConfig, RateLimitConfig, resolve_access, unknown_yaml_keys,
 };
 
@@ -13,6 +14,28 @@ pub struct HotReloadableConfig {
     pub connection_limit: ConnectionLimitConfig,
     pub rate_limit: RateLimitConfig,
     pub auth: AuthConfig,
+}
+
+impl From<&Config> for HotReloadableConfig {
+    fn from(config: &Config) -> Self {
+        Self {
+            connection_limit: config.connection_limit.clone(),
+            rate_limit: config.rate_limit.clone(),
+            auth: config.auth.clone(),
+        }
+    }
+}
+
+/// The file's content, and what it makes of `current`.
+pub fn load_file(
+    path: &str,
+    current: &HotReloadableConfig,
+) -> Result<(String, HotReloadableConfig), String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read the hot reload file {path}: {e}"))?;
+    let loaded = load_hot_reloadable_config(&content, current)
+        .ok_or_else(|| format!("the hot reload file {path} is not valid"))?;
+    Ok((content, loaded))
 }
 
 pub struct HotReloadManager {
@@ -49,10 +72,7 @@ impl HotReloadManager {
             return Ok(());
         };
 
-        let content = std::fs::read_to_string(&path)
-            .map_err(|e| format!("cannot read the hot reload file {path}: {e}"))?;
-        let initial = load_hot_reloadable_config(&content, &self.get())
-            .ok_or_else(|| format!("the hot reload file {path} is not valid"))?;
+        let (content, initial) = load_file(&path, &self.get())?;
         self.config.store(Arc::new(initial));
         let mut applied = Some(content);
         info!(path = %path, "hot reload: watching config file for changes");

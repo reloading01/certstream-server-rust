@@ -252,6 +252,20 @@ async fn a_separate_watch_file_applies_from_the_start() {
     let server = Server::start(&dir, &[]).await;
     assert_eq!(server.stats(None).await, 401);
     assert_eq!(server.stats(Some("watched")).await, 200);
+
+    let validates = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_certstream-server-rust"))
+            .current_dir(&dir)
+            .env("CERTSTREAM_CONFIG", dir.join("config.yaml"))
+            .arg("--validate-config")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(validates());
+    std::fs::write(&watched, "auth: {enabled: true, tokens: []}\n").unwrap();
+    assert!(!validates());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

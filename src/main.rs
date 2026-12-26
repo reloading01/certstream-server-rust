@@ -330,12 +330,7 @@ async fn main() {
     };
 
     let hot_reload_manager = if config.hot_reload.enabled {
-        let initial_hot_config = HotReloadableConfig {
-            connection_limit: config.connection_limit.clone(),
-            rate_limit: config.rate_limit.clone(),
-            auth: config.auth.clone(),
-        };
-        let manager = HotReloadManager::new(initial_hot_config);
+        let manager = HotReloadManager::new(HotReloadableConfig::from(&config));
         let watch_path = config
             .hot_reload
             .watch_path
@@ -1720,7 +1715,21 @@ fn print_config_warnings(config: &Config) {
 fn print_config_validation(config: &Config) {
     println!("Validating configuration...");
     print_config_warnings(config);
-    match config.validate() {
+    let watched = match &config.hot_reload.watch_path {
+        Some(path) if config.hot_reload.enabled => {
+            hot_reload::load_file(path, &HotReloadableConfig::from(config)).map(|_| ())
+        }
+        _ => Ok(()),
+    };
+    let checked = config.validate().and_then(|()| {
+        watched.map_err(|message| {
+            vec![ConfigValidationError {
+                field: "hot_reload.watch_path".to_string(),
+                message,
+            }]
+        })
+    });
+    match checked {
         Ok(()) => {
             println!("Configuration is valid.");
             if let Some(ref path) = config.config_path {
