@@ -6,16 +6,7 @@ use reqwest::Client;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
-use thiserror::Error;
-use tracing::{debug, info, warn};
-
-#[derive(Error, Debug)]
-pub enum LogListError {
-    #[error("HTTP error: {0}")]
-    Http(#[from] reqwest::Error),
-    #[error("No usable logs found")]
-    NoLogs,
-}
+use tracing::{info, warn};
 
 #[derive(Debug, Deserialize)]
 struct LogListResponse {
@@ -375,37 +366,6 @@ fn make_test_log(description: &str, url: &str, state: Option<LogState>) -> CtLog
     }
 }
 
-/// Probe a log for reachability. Dispatches by `LogType`:
-/// - `Rfc6962` logs respond on `/ct/v1/get-sth`.
-/// - `StaticCt` logs respond on `/checkpoint`.
-///
-/// Static-CT logs do not implement `get-sth`, so attempting it produces false
-/// negatives. When the spec evolves and a log temporarily exposes both, either
-/// endpoint is sufficient — we treat any `200` on the type-appropriate URL as
-/// reachable.
-async fn probe_log(client: &Client, log: &CtLog) -> bool {
-    let url = match log.log_type {
-        LogType::Rfc6962 => format!("{}/ct/v1/get-sth", log.normalized_url()),
-        LogType::StaticCt => format!("{}/checkpoint", log.normalized_url()),
-    };
-    match client
-        .get(&url)
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => true,
-        Ok(resp) => {
-            debug!(log = %log.description, status = %resp.status(), kind = ?log.log_type, "log not reachable");
-            false
-        }
-        Err(_) => {
-            debug!(log = %log.description, kind = ?log.log_type, "log not reachable");
-            false
-        }
-    }
-}
-
 /// Parse already-fetched catalog JSON bytes into `CtLog` candidates. Unknown
 /// operator/log keys are counted, never a parse crash; malformed catalog JSON
 /// yields zero entries and a counted skip rather than aborting the whole
@@ -558,13 +518,12 @@ impl LogExclusions {
     }
 }
 
-/// What discovery resolved: the logs to run watchers for, and the catalog logs
-/// that did not answer the availability probe. The second set is kept apart
-/// rather than discarded, so a refresh can tell a log that is slow or
-/// throttling from one the catalog dropped.
+/// What discovery resolved: the catalog logs to watch, plus `custom_logs`.
 pub struct DiscoveredLogs {
-    pub reachable: Vec<CtLog>,
-    pub unreachable: Vec<CtLog>,
+    pub logs: Vec<CtLog>,
+    /// Every catalog that should be authoritative was fetched, verified and
+    /// parsed. Only then does a log missing from `logs` mean it was delisted.
+    pub complete: bool,
 }
 
 /// Discover CT logs from the signed catalog registry and append the operator's
@@ -573,9 +532,8 @@ pub struct DiscoveredLogs {
 ///
 /// Logs appearing in multiple catalogs are deduped by `log_id`; authority is the
 /// OR across sources (any authoritative source that lists a log makes it
-/// spawn-eligible). Authoritative discovered logs are then health-probed in
-/// parallel. Custom logs are explicit operator intent and always included
-/// without probing.
+/// spawn-eligible). Custom logs are explicit operator intent: they are included
+/// even when no catalog could be read.
 pub async fn fetch_log_list(
     client: &Client,
     catalogs: &[Box<dyn SignedCatalog>],
@@ -584,7 +542,7 @@ pub async fn fetch_log_list(
     request_timeout: Duration,
     user_agent: &str,
     exclusions: &LogExclusions,
-) -> Result<DiscoveredLogs, LogListError> {
+) -> DiscoveredLogs {
     // Apple has no detached signature, so it is fetched through a dedicated
     // client that pins the issuer-CA SPKI on top of WebPKI validation. If that
     // client cannot be built, Apple is skipped this cycle rather than fetched
@@ -616,20 +574,22 @@ pub async fn fetch_log_list(
     // Merge by log_id. Value: (CtLog, runtime_authoritative). Authority is OR'd
     // across sources; the first-seen CtLog data wins (identity is stable by id).
     let mut merged: HashMap<String, (CtLog, bool)> = HashMap::new();
-    let mut had_success = false;
+    let mut complete = true;
     for (cat, res) in results {
+        let expected = catalog::expected_runtime_authoritative(cat.as_ref(), authority_overrides);
         let fetch: CatalogFetch = match res {
             Ok(f) => f,
             Err(e) => {
                 warn!(catalog_source = cat.name(), error = %e, "catalog fetch failed; continuing with remaining sources");
+                complete &= !expected;
                 continue;
             }
         };
-        had_success = true;
         let authoritative =
             catalog::effective_runtime_authoritative(cat.as_ref(), &fetch, authority_overrides);
         let parsed = parse_list(&fetch.raw_bytes, cat.name());
         let parsed_count = parsed.len();
+        complete &= !expected || (authoritative && parsed_count > 0);
         for log in parsed {
             let Some(id) = log.log_id.clone().filter(|s| !s.is_empty()) else {
                 // No usable identity — can't dedup or carry provenance. Count + skip.
@@ -655,12 +615,9 @@ pub async fn fetch_log_list(
             "processed catalog source"
         );
     }
-    if !had_success {
-        return Err(LogListError::NoLogs);
-    }
 
     let unmatched = exclusions.unmatched(&merged.values().map(|(log, _)| log).collect::<Vec<_>>());
-    if !unmatched.is_empty() {
+    if complete && !unmatched.is_empty() {
         warn!(
             unmatched = ?unmatched,
             "excluded_operators / excluded_logs entries match no catalog log and have no effect"
@@ -668,55 +625,21 @@ pub async fn fetch_log_list(
     }
 
     // Spawn candidates: runtime-authoritative, currently usable, and not
-    // excluded. Excluded logs are dropped before the availability probe so
-    // they are never contacted.
-    let candidate_logs: Vec<CtLog> = merged
+    // excluded.
+    let mut logs: Vec<CtLog> = merged
         .into_values()
         .filter(|(_, authoritative)| *authoritative)
         .map(|(log, _)| log)
         .filter(|l| l.is_usable() && !exclusions.excludes(l))
         .collect();
     info!(
-        count = candidate_logs.len(),
-        "checking CT log availability (authoritative set)"
+        count = logs.len(),
+        complete, "resolved CT logs from the catalogs"
     );
 
-    let health_checks: Vec<_> = candidate_logs
-        .into_iter()
-        .map(|log| {
-            let client = client.clone();
-            async move {
-                let reachable = probe_log(&client, &log).await;
-                (log, reachable)
-            }
-        })
-        .collect();
+    logs.extend(custom_logs.into_iter().map(CtLog::from));
 
-    let (reachable, unreachable): (Vec<_>, Vec<_>) = join_all(health_checks)
-        .await
-        .into_iter()
-        .partition(|(_, reachable)| *reachable);
-    let mut logs: Vec<CtLog> = reachable.into_iter().map(|(log, _)| log).collect();
-    let unreachable: Vec<CtLog> = unreachable.into_iter().map(|(log, _)| log).collect();
-
-    info!(
-        reachable = logs.len(),
-        unreachable = unreachable.len(),
-        "CT log availability check complete"
-    );
-
-    for custom_log in custom_logs {
-        logs.push(CtLog::from(custom_log));
-    }
-
-    if logs.is_empty() {
-        return Err(LogListError::NoLogs);
-    }
-
-    Ok(DiscoveredLogs {
-        reachable: logs,
-        unreachable,
-    })
+    DiscoveredLogs { logs, complete }
 }
 
 #[cfg(test)]

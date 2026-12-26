@@ -184,13 +184,19 @@ pub fn effective_runtime_authoritative(
     fetch: &CatalogFetch,
     overrides: &std::collections::HashMap<String, bool>,
 ) -> bool {
-    if !fetch.verified {
-        return false;
-    }
-    match overrides.get(cat.name()) {
-        Some(&v) => v,
-        None => cat.code_default_runtime_authoritative(),
-    }
+    fetch.verified && expected_runtime_authoritative(cat, overrides)
+}
+
+/// Whether a source is authoritative once its signature verifies.
+pub fn expected_runtime_authoritative(
+    cat: &dyn SignedCatalog,
+    overrides: &std::collections::HashMap<String, bool>,
+) -> bool {
+    cat.sig_url().is_some()
+        && overrides
+            .get(cat.name())
+            .copied()
+            .unwrap_or_else(|| cat.code_default_runtime_authoritative())
 }
 
 #[cfg(test)]

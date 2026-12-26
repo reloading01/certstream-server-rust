@@ -35,7 +35,8 @@ use tracing_subscriber::EnvFilter;
 use api::{ApiState, CertificateCache, LogTracker, ServerStats};
 use cli::{CliArgs, DEFAULT_USER_AGENT, VERSION};
 use config::{Config, ConfigValidationError, CtLogConfig};
-use ct::{fetch_log_list, WatcherContext};
+use ct::catalog::{SignedCatalog, catalog_registry};
+use ct::{WatcherContext, fetch_log_list};
 use dedup::DedupFilter;
 use health::{deep_health, example_json, health, HealthState};
 use hot_reload::{HotReloadManager, HotReloadableConfig};
@@ -411,8 +412,16 @@ async fn main() {
         };
 
         let pool = Arc::new(parking_lot::Mutex::new(WatcherPool::default()));
-        let (rfc_count, static_count) =
-            discover_and_spawn(&config, &log_tracker, &watcher_ctx, &transport, &pool).await;
+        let catalogs = catalog_registry();
+        let (rfc_count, static_count, complete) = discover_and_spawn(
+            &config,
+            &log_tracker,
+            &watcher_ctx,
+            &transport,
+            &pool,
+            &catalogs,
+        )
+        .await;
 
         if rfc_count == 0 && static_count == 0 {
             error!("no CT log watchers were started — refusing to run with zero sources");
@@ -425,13 +434,16 @@ async fn main() {
             info!("periodic log list refresh disabled");
         } else {
             info!(interval_secs = refresh_secs, "periodic log list refresh enabled");
+        }
+        if refresh_secs > 0 || !complete {
             spawn_log_refresh(
                 Arc::new(config.clone()),
-                log_tracker.clone(),
-                watcher_ctx.clone(),
-                transport.clone(),
+                watcher_ctx,
+                transport,
                 pool,
-                Duration::from_secs(refresh_secs),
+                catalogs,
+                (refresh_secs > 0).then(|| Duration::from_secs(refresh_secs)),
+                complete,
             );
         }
     } else {
@@ -693,6 +705,7 @@ struct RunningWatcher {
     name: String,
     url: String,
     local: bool,
+    kind: WorkerKind,
 }
 
 /// The set of watchers currently running, and the per-operator limiters they
@@ -713,31 +726,22 @@ struct WatcherPool {
 struct ResolvedLogs {
     logs: Vec<ct::CtLog>,
     local_keys: std::collections::HashSet<String>,
-    /// Catalog logs that did not answer the availability probe. No watcher is
-    /// started for them, but they are still listed, so one that is already
-    /// running is not mistaken for a delisted log.
-    unreachable_keys: std::collections::HashSet<String>,
+    /// See [`ct::DiscoveredLogs::complete`].
+    complete: bool,
 }
 
-impl ResolvedLogs {
-    /// Every log the catalog currently lists, answering or not.
-    fn listed_keys(&self) -> std::collections::HashSet<String> {
-        self.logs
-            .iter()
-            .map(watcher_key)
-            .chain(self.unreachable_keys.iter().cloned())
-            .collect()
-    }
-}
-
-async fn resolve_logs(config: &Config, ctx: &WatcherContext) -> Result<ResolvedLogs, String> {
+async fn resolve_logs(
+    config: &Config,
+    ctx: &WatcherContext,
+    catalogs: &[Box<dyn SignedCatalog>],
+) -> Result<ResolvedLogs, String> {
     use ct::LogType;
 
     // Drive the signed-catalog registry. Per-source authority comes from
     // ct_log.catalog_authority_overrides; signature verification gates auto-spawn.
     let discovered = fetch_log_list(
         &ctx.client,
-        &ct::catalog::catalog_registry(),
+        catalogs,
         &config.ct_log.catalog_authority_overrides,
         config.custom_logs.clone(),
         Duration::from_secs(config.ct_log.request_timeout_secs),
@@ -747,11 +751,8 @@ async fn resolve_logs(config: &Config, ctx: &WatcherContext) -> Result<ResolvedL
             &config.ct_log.excluded_logs,
         ),
     )
-    .await
-    .map_err(|e| format!("failed to fetch any CT log list: {e}"))?;
-    let unreachable_keys: std::collections::HashSet<String> =
-        discovered.unreachable.iter().map(watcher_key).collect();
-    let mut all_logs = discovered.reachable;
+    .await;
+    let mut all_logs = discovered.logs;
 
     // Splice in configured static logs by expected CT log ID when provided.
     // A configured static log with the same CT log ID as a discovered log
@@ -818,7 +819,7 @@ async fn resolve_logs(config: &Config, ctx: &WatcherContext) -> Result<ResolvedL
     Ok(ResolvedLogs {
         logs: all_logs,
         local_keys,
-        unreachable_keys,
+        complete: discovered.complete,
     })
 }
 
@@ -857,7 +858,8 @@ fn warn_unmatched_operators(config: &Config, all_logs: &[ct::CtLog]) {
 }
 
 /// Bring the running watcher set in line with `all_logs`: start one for every
-/// log that has none, and apply the removal policy to the rest.
+/// log that has none, and apply the removal policy to the rest, unless a missing
+/// catalog leaves open which logs are still listed.
 /// Returns (rfc6962 running, static-ct running, started, stopped).
 fn reconcile_pool(
     pool: &mut WatcherPool,
@@ -870,16 +872,17 @@ fn reconcile_pool(
 ) -> (usize, usize, usize, usize) {
     use ct::LogType;
 
-    let present = resolved.listed_keys();
-    let ResolvedLogs { logs, local_keys, .. } = resolved;
+    let ResolvedLogs {
+        logs,
+        local_keys,
+        complete,
+    } = resolved;
+    let present: std::collections::HashSet<String> = logs.iter().map(watcher_key).collect();
     let local_keys = &local_keys;
 
     // Partition by type — the two watcher pools differ in protocol.
     let (rfc_logs, static_logs): (Vec<_>, Vec<_>) =
         logs.into_iter().partition(|l| l.log_type == LogType::Rfc6962);
-
-    let rfc_total = rfc_logs.len();
-    let static_total = static_logs.len();
 
     let rfc_started = spawn_pool(
         "RFC 6962",
@@ -890,7 +893,6 @@ fn reconcile_pool(
         transport,
         pool,
         local_keys,
-        "certstream_ct_logs_count",
         if stagger { 50 } else { 0 },
         WorkerKind::Rfc6962,
     );
@@ -904,24 +906,27 @@ fn reconcile_pool(
         transport,
         pool,
         local_keys,
-        "certstream_static_ct_logs_count",
         if stagger { 100 } else { 0 },
         WorkerKind::StaticCt,
     );
 
-    let stopped = retire_absent(
-        pool,
-        &present,
-        config.ct_log.removed_log_policy,
-        log_tracker,
-    );
+    let stopped = if complete {
+        retire_absent(
+            pool,
+            &present,
+            config.ct_log.removed_log_policy,
+            log_tracker,
+        )
+    } else {
+        0
+    };
 
-    (
-        if config.ct_log.rfc6962_enabled { rfc_total } else { 0 },
-        if config.ct_log.static_ct_enabled { static_total } else { 0 },
-        rfc_started + static_started,
-        stopped,
-    )
+    let running = |kind| pool.running.values().filter(|w| w.kind == kind).count();
+    let rfc = running(WorkerKind::Rfc6962);
+    let static_ct = running(WorkerKind::StaticCt);
+    metrics::gauge!("certstream_ct_logs_count").set(rfc as f64);
+    metrics::gauge!("certstream_static_ct_logs_count").set(static_ct as f64);
+    (rfc, static_ct, rfc_started + static_started, stopped)
 }
 
 /// Stop the watchers whose logs the refreshed list no longer carries.
@@ -952,33 +957,30 @@ fn retire_absent(
     stopped
 }
 
+/// Startup discovery. Returns (rfc6962 running, static-ct running, whether every
+/// authoritative catalog was read).
 async fn discover_and_spawn(
     config: &Config,
     log_tracker: &Arc<LogTracker>,
     ctx: &WatcherContext,
     transport: &OperatorTransport,
     pool: &parking_lot::Mutex<WatcherPool>,
-) -> (usize, usize) {
+    catalogs: &[Box<dyn SignedCatalog>],
+) -> (usize, usize, bool) {
     // Resolved before the lock is taken: the pool guard must never be held
     // across an await.
-    let resolved = match resolve_logs(config, ctx).await {
+    let resolved = match resolve_logs(config, ctx, catalogs).await {
         Ok(v) => v,
         Err(e) => {
             error!(error = %e, "CT log discovery failed");
-            // Startup keeps its old contract: a resolvable-identity conflict
-            // is fatal, an empty list falls through to the zero-sources check.
-            if e.contains("conflicts") || e.contains("same log_id") {
-                std::process::exit(1);
-            }
-            ResolvedLogs {
-                logs: Vec::new(),
-                local_keys: std::collections::HashSet::new(),
-                unreachable_keys: std::collections::HashSet::new(),
-            }
+            std::process::exit(1);
         }
     };
 
-    warn_unmatched_operators(config, &resolved.logs);
+    let complete = resolved.complete;
+    if complete {
+        warn_unmatched_operators(config, &resolved.logs);
+    }
     let (rfc, static_ct, _, _) = reconcile_pool(
         &mut pool.lock(),
         resolved,
@@ -988,41 +990,61 @@ async fn discover_and_spawn(
         transport,
         true,
     );
-    (rfc, static_ct)
+    (rfc, static_ct, complete)
+}
+
+/// How soon a refresh that could not read every authoritative catalog is
+/// repeated: first this, doubling up to the cap or the refresh interval.
+const CATALOG_RETRY_INITIAL: Duration = Duration::from_secs(30);
+const CATALOG_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
+
+/// The wait before the next refresh after `misses` failed ones in a row, or
+/// `None` when nothing is missing and periodic refresh is off.
+fn refresh_wait(misses: u32, interval: Option<Duration>) -> Option<Duration> {
+    let Some(doublings) = misses.checked_sub(1) else {
+        return interval;
+    };
+    let retry = CATALOG_RETRY_INITIAL.saturating_mul(2u32.saturating_pow(doublings));
+    Some(
+        retry
+            .min(interval.unwrap_or(CATALOG_RETRY_MAX))
+            .min(CATALOG_RETRY_MAX),
+    )
 }
 
 /// Re-resolve the log list on an interval and reconcile the watcher pool
 /// against it, so a log added to the catalog is picked up by a server that
-/// has been up for months.
+/// has been up for months. Without an interval it only runs until the first
+/// `complete` list, so a server started without its catalogs still gets them.
 ///
 /// A refresh that cannot resolve a list changes nothing: the running watchers
 /// are the last known-good set, and losing the catalog for an hour is not a
 /// reason to stop reading the logs it named.
 fn spawn_log_refresh(
     config: Arc<Config>,
-    log_tracker: Arc<LogTracker>,
     ctx: WatcherContext,
     transport: OperatorTransport,
     pool: Arc<parking_lot::Mutex<WatcherPool>>,
-    interval: Duration,
+    catalogs: Vec<Box<dyn SignedCatalog>>,
+    interval: Option<Duration>,
+    complete: bool,
 ) {
     let cancel = ctx.shutdown.clone();
+    let mut misses = u32::from(!complete);
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(interval);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        tick.tick().await; // the first tick fires immediately; discovery just ran
-        loop {
+        while let Some(wait) = refresh_wait(misses, interval) {
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                _ = tick.tick() => {}
+                _ = tokio::time::sleep(wait) => {}
             }
 
             metrics::counter!("certstream_log_refresh_total").increment(1);
-            let resolved = match resolve_logs(&config, &ctx).await {
+            let resolved = match resolve_logs(&config, &ctx, &catalogs).await {
                 Ok(v) => v,
                 Err(e) => {
                     warn!(error = %e, "log list refresh failed; keeping the running watchers");
                     metrics::counter!("certstream_log_refresh_failures_total").increment(1);
+                    misses = misses.saturating_add(1);
                     continue;
                 }
             };
@@ -1033,21 +1055,34 @@ fn spawn_log_refresh(
             if resolved.logs.is_empty() {
                 warn!("log list refresh resolved zero logs; keeping the running watchers");
                 metrics::counter!("certstream_log_refresh_failures_total").increment(1);
+                misses = misses.saturating_add(1);
                 continue;
             }
 
+            let complete = resolved.complete;
+            let recovering = misses > 0;
+            if complete && recovering {
+                warn_unmatched_operators(&config, &resolved.logs);
+            }
             let (rfc, static_ct, started, stopped) = reconcile_pool(
                 &mut pool.lock(),
                 resolved,
                 &config,
-                &log_tracker,
+                &ctx.tracker,
                 &ctx,
                 &transport,
-                false,
+                recovering,
             );
 
-            metrics::gauge!("certstream_log_refresh_last_success_timestamp")
-                .set(chrono::Utc::now().timestamp() as f64);
+            if complete {
+                misses = 0;
+                metrics::gauge!("certstream_log_refresh_last_success_timestamp")
+                    .set(chrono::Utc::now().timestamp() as f64);
+            } else {
+                warn!("an authoritative CT log catalog could not be read; no watcher was stopped");
+                misses = misses.saturating_add(1);
+                metrics::counter!("certstream_log_refresh_failures_total").increment(1);
+            }
             if started > 0 || stopped > 0 {
                 info!(
                     added = started,
@@ -1091,32 +1126,27 @@ async fn run_backfill(request: Result<cli::BackfillArgs, String>, config: &Confi
         }
     };
 
-    let logs = match fetch_log_list(
+    let discovered = fetch_log_list(
         &client,
-        &ct::catalog::catalog_registry(),
+        &catalog_registry(),
         &config.ct_log.catalog_authority_overrides,
         config.custom_logs.clone(),
         Duration::from_secs(config.ct_log.request_timeout_secs),
         &user_agent,
         &ct::LogExclusions::default(),
     )
-    .await
-    {
-        Ok(discovered) => {
-            let mut logs = discovered.reachable;
-            logs.extend(config.static_logs.iter().cloned().map(ct::CtLog::from));
-            logs
-        }
-        Err(e) => {
-            eprintln!("failed to fetch the CT log list: {e}");
-            std::process::exit(1);
-        }
-    };
+    .await;
+    let mut logs = discovered.logs;
+    logs.extend(config.static_logs.iter().cloned().map(ct::CtLog::from));
 
     let target = match backfill::resolve_target(&logs, &args.log) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("{e}");
+            if !discovered.complete {
+                eprintln!("the CT log list could not be fetched in full");
+                std::process::exit(1);
+            }
             std::process::exit(2);
         }
     };
@@ -1150,7 +1180,7 @@ async fn run_backfill(request: Result<cli::BackfillArgs, String>, config: &Confi
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum WorkerKind {
     Rfc6962,
     StaticCt,
@@ -1179,17 +1209,13 @@ fn spawn_pool(
     transport: &OperatorTransport,
     pool: &mut WatcherPool,
     local_keys: &std::collections::HashSet<String>,
-    count_gauge: &'static str,
     startup_stagger_ms: u64,
     kind: WorkerKind,
 ) -> usize {
     if !enabled {
         info!(family, "watchers disabled by config");
-        metrics::gauge!(count_gauge).set(0.0);
         return 0;
     }
-
-    metrics::gauge!(count_gauge).set(logs.len() as f64);
 
     let fresh: Vec<ct::CtLog> = logs
         .into_iter()
@@ -1257,6 +1283,7 @@ fn spawn_pool(
                 name: log.description.clone(),
                 url: log.normalized_url(),
                 local: local_keys.contains(&key),
+                kind,
             },
         );
         spawn_worker_loop(log, wctx, startup_stagger_ms * index as u64, kind);
@@ -1707,6 +1734,7 @@ mod tests {
                 name: key.to_string(),
                 url: url.to_string(),
                 local,
+                kind: WorkerKind::Rfc6962,
             },
         );
         cancel
@@ -1945,37 +1973,6 @@ mod tests {
         );
     }
 
-    /// A log the catalog still lists but that failed this cycle's availability
-    /// probe is slow or throttling us, not delisted. Stopping its watcher
-    /// would lose the log until the next restart.
-    #[test]
-    fn a_listed_log_that_failed_the_probe_keeps_its_watcher() {
-        let tracker = LogTracker::new();
-        let mut pool = WatcherPool::default();
-        let throttled = test_log("Eszigno", "https://eszigno.example/2026h2/", Some("abc="));
-        let watcher = running(
-            &mut pool,
-            &watcher_key(&throttled),
-            &throttled.normalized_url(),
-            false,
-        );
-        let resolved = ResolvedLogs {
-            logs: Vec::new(),
-            local_keys: HashSet::new(),
-            unreachable_keys: HashSet::from([watcher_key(&throttled)]),
-        };
-
-        let stopped = retire_absent(
-            &mut pool,
-            &resolved.listed_keys(),
-            RemovedLogPolicy::Stop,
-            &tracker,
-        );
-
-        assert_eq!(stopped, 0);
-        assert!(!watcher.is_cancelled());
-    }
-
     /// Retiring a watcher has to take the log out of the tracker too, or
     /// `/api/logs` and the health rollup keep counting a watcher that is gone.
     #[test]
@@ -2103,5 +2100,339 @@ mod tests {
             vec!["Geomys".to_string(), "sectigo".to_string()]
         );
         assert!(unmatched_operator_keys(std::iter::empty(), &known).is_empty());
+    }
+
+    /// Loopback server for catalogs and logs. `replies` overrides a path; any
+    /// other `get-sth` answers with an empty tree.
+    #[derive(Clone, Default)]
+    struct FakeNet {
+        base: String,
+        replies: Arc<parking_lot::Mutex<HashMap<String, (u16, String)>>>,
+        hits: Arc<parking_lot::Mutex<Vec<String>>>,
+    }
+
+    impl FakeNet {
+        async fn start() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let net = Self {
+                base: format!("http://{}", listener.local_addr().unwrap()),
+                ..Self::default()
+            };
+            let server = net.clone();
+            let app = Router::new().fallback(move |request: axum::extract::Request| async move {
+                let path = request.uri().path().to_string();
+                server.hits.lock().push(request.uri().to_string());
+                let (status, body) = match server.replies.lock().get(&path) {
+                    Some(reply) => reply.clone(),
+                    None if path.ends_with("/get-sth") => (200, r#"{"tree_size":0}"#.to_string()),
+                    None => (404, String::new()),
+                };
+                (axum::http::StatusCode::from_u16(status).unwrap(), body)
+            });
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            net
+        }
+
+        fn reply(&self, path: &str, status: u16, body: impl Into<String>) {
+            self.replies
+                .lock()
+                .insert(path.to_string(), (status, body.into()));
+        }
+
+        fn hits(&self, path: &str) -> usize {
+            self.hits.lock().iter().filter(|hit| *hit == path).count()
+        }
+
+        /// A catalog of RFC 6962 logs, given as (name, URL) pairs.
+        fn list(logs: &[(&str, String)]) -> String {
+            let logs: Vec<_> = logs
+                .iter()
+                .map(|(name, url)| {
+                    serde_json::json!({"description": name, "url": url, "log_id": format!("id-{name}")})
+                })
+                .collect();
+            serde_json::json!({"operators": [{"name": "Cloudflare", "logs": logs}]}).to_string()
+        }
+
+        fn url(&self, log: &str) -> String {
+            format!("{}/{log}", self.base)
+        }
+
+        /// Publish `body` as a catalog with a matching signature.
+        fn sign(&self, catalog: &str, body: String) {
+            self.reply(&format!("/{catalog}.sig"), 200, body.clone());
+            self.reply(&format!("/{catalog}.json"), 200, body);
+        }
+
+        fn publish(&self, catalog: &str, names: &[&str]) {
+            let logs: Vec<_> = names.iter().map(|name| (*name, self.url(name))).collect();
+            self.sign(catalog, Self::list(&logs));
+        }
+    }
+
+    /// Signed by repeating the list as its own signature.
+    struct FakeCatalog {
+        name: &'static str,
+        list_url: &'static str,
+        sig_url: Option<&'static str>,
+        authoritative: bool,
+    }
+
+    impl SignedCatalog for FakeCatalog {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn code_default_runtime_authoritative(&self) -> bool {
+            self.authoritative
+        }
+        fn list_url(&self) -> &'static str {
+            self.list_url
+        }
+        fn sig_url(&self) -> Option<&'static str> {
+            self.sig_url
+        }
+        fn expected_key_fingerprint(&self) -> Option<&'static str> {
+            None
+        }
+        fn verify(&self, bytes: &[u8], sig: &[u8]) -> Result<(), ct::catalog::VerifyError> {
+            if bytes == sig {
+                Ok(())
+            } else {
+                Err(ct::catalog::VerifyError::BadSignature)
+            }
+        }
+    }
+
+    /// Discovery and refresh against a [`FakeNet`]: `usable` is authoritative,
+    /// `all` only by override, `unsigned` never.
+    struct Rig {
+        net: FakeNet,
+        config: Arc<Config>,
+        ctx: WatcherContext,
+        transport: OperatorTransport,
+        pool: Arc<parking_lot::Mutex<WatcherPool>>,
+        complete: std::cell::Cell<bool>,
+    }
+
+    impl Rig {
+        fn new(net: &FakeNet, yaml: &str) -> Self {
+            let mut config = Config::from_yaml(yaml);
+            config.ct_log.retry_max_attempts = 1;
+            let tx = broadcast::channel(16).0;
+            let ctx = WatcherContext {
+                resume: None,
+                client: Client::new(),
+                tx: tx.clone(),
+                config: Arc::new(config.ct_log.clone()),
+                state_manager: StateManager::new(None, config::StateRecovery::Fresh).unwrap(),
+                cache: Arc::new(CertificateCache::new(16)),
+                stats: Arc::new(ServerStats::new()),
+                tracker: Arc::new(LogTracker::new()),
+                shutdown: CancellationToken::new(),
+                dedup: Arc::new(DedupFilter::new()),
+                filters: filter::FilterHub::new(tx),
+                nats: None,
+                rate_limiter: None,
+                streams: Arc::new(config.streams.clone()),
+                issuer_cache: Arc::new(ct::static_ct::IssuerCache::new()),
+            };
+            Self {
+                net: net.clone(),
+                transport: OperatorTransport::new(&config.ct_log, DEFAULT_USER_AGENT),
+                config: Arc::new(config),
+                ctx,
+                pool: Arc::default(),
+                complete: Default::default(),
+            }
+        }
+
+        fn catalogs(&self) -> Vec<Box<dyn SignedCatalog>> {
+            let url = |file: &str| -> &'static str { self.net.url(file).leak() };
+            vec![
+                Box::new(FakeCatalog {
+                    name: "usable",
+                    list_url: url("usable.json"),
+                    sig_url: Some(url("usable.sig")),
+                    authoritative: true,
+                }),
+                Box::new(FakeCatalog {
+                    name: "all",
+                    list_url: url("all.json"),
+                    sig_url: Some(url("all.sig")),
+                    authoritative: false,
+                }),
+                Box::new(FakeCatalog {
+                    name: "unsigned",
+                    list_url: url("unsigned.json"),
+                    sig_url: None,
+                    authoritative: false,
+                }),
+            ]
+        }
+
+        async fn boot(&self) -> (usize, usize) {
+            let (rfc, static_ct, complete) = discover_and_spawn(
+                &self.config,
+                &self.ctx.tracker,
+                &self.ctx,
+                &self.transport,
+                &self.pool,
+                &self.catalogs(),
+            )
+            .await;
+            self.complete.set(complete);
+            (rfc, static_ct)
+        }
+
+        fn refresh_every(&self, interval: Duration) {
+            spawn_log_refresh(
+                self.config.clone(),
+                self.ctx.clone(),
+                self.transport.clone(),
+                self.pool.clone(),
+                self.catalogs(),
+                Some(interval),
+                self.complete.get(),
+            );
+        }
+
+        /// Wait until two more refreshes have read the catalogs, so at least
+        /// one that started after this call has been applied.
+        async fn two_refreshes(&self) {
+            let target = self.net.hits("/usable.json") + 3;
+            until(|| self.net.hits("/usable.json") >= target).await;
+        }
+
+        fn running(&self) -> Vec<String> {
+            let pool = self.pool.lock();
+            let mut names: Vec<_> = pool.running.values().map(|w| w.name.clone()).collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            self.ctx.shutdown.cancel();
+        }
+    }
+
+    async fn until(mut done: impl FnMut() -> bool) {
+        for _ in 0..1_000 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the expected state was not reached in 10 s");
+    }
+
+    const REFRESH: Duration = Duration::from_millis(50);
+
+    /// Whatever keeps an authoritative catalog from being read, the logs it
+    /// named are not delisted, and a custom log does not change that.
+    #[tokio::test]
+    async fn a_refresh_that_cannot_read_a_catalog_stops_no_watcher() {
+        for all_authoritative in [false, true] {
+            let net = FakeNet::start().await;
+            let yaml = format!(
+                "custom_logs: [{{name: mine, url: '{}'}}]\n\
+                 ct_log: {{catalog_authority_overrides: {{all: {all_authoritative}}}}}",
+                net.url("mine")
+            );
+            let publish = || {
+                net.publish("usable", &["a", "b"]);
+                net.publish("all", &["a", "b", "c"]);
+            };
+            publish();
+            net.reply("/unsigned.json", 200, FakeNet::list(&[("a", net.url("a"))]));
+            let rig = Rig::new(&net, &yaml);
+            rig.boot().await;
+            let everything = rig.running();
+            assert_eq!(everything.len(), if all_authoritative { 4 } else { 3 });
+            rig.refresh_every(REFRESH);
+
+            let entry_without_url = r#"{"operators":[{"name":"Op","logs":[{"log_id":"x"}]}]}"#;
+            type Failure<'a> = (&'a str, Box<dyn Fn() + 'a>);
+            let failures: [Failure; 5] = [
+                ("list 500", Box::new(|| net.reply("/usable.json", 500, ""))),
+                (
+                    "signature 500",
+                    Box::new(|| net.reply("/usable.sig", 500, "")),
+                ),
+                (
+                    "signature of another list",
+                    Box::new(|| net.reply("/usable.sig", 200, "old")),
+                ),
+                (
+                    "list does not parse",
+                    Box::new(|| net.sign("usable", entry_without_url.into())),
+                ),
+                (
+                    "only the wider list fails",
+                    Box::new(|| net.reply("/all.json", 500, "")),
+                ),
+            ];
+            for (failure, fail) in failures {
+                fail();
+                rig.two_refreshes().await;
+                assert_eq!(rig.running(), everything, "{failure}");
+                publish();
+            }
+
+            net.publish("usable", &["a"]);
+            net.publish("all", &["a"]);
+            until(|| rig.running() == ["a", "mine"]).await;
+        }
+    }
+
+    #[test]
+    fn a_missed_catalog_is_retried_sooner_than_the_interval() {
+        let secs = Duration::from_secs;
+        let hourly = Some(secs(3_600));
+        assert_eq!(refresh_wait(0, hourly), hourly);
+        assert_eq!(refresh_wait(1, hourly), Some(secs(30)));
+        assert_eq!(refresh_wait(2, hourly), Some(secs(60)));
+        assert_eq!(refresh_wait(u32::MAX, hourly), hourly);
+        assert_eq!(refresh_wait(1, Some(secs(5))), Some(secs(5)));
+
+        assert_eq!(refresh_wait(0, None), None, "0 turns periodic refresh off");
+        assert_eq!(refresh_wait(1, None), Some(secs(30)));
+        assert_eq!(refresh_wait(u32::MAX, None), Some(CATALOG_RETRY_MAX));
+    }
+
+    #[tokio::test]
+    async fn local_logs_run_without_a_catalog_and_the_rest_follow() {
+        let net = FakeNet::start().await;
+        let yaml = format!(
+            "custom_logs: [{{name: mine, url: '{}'}}]\nstatic_logs: [{{name: tiled, url: '{}'}}]",
+            net.url("mine"),
+            net.url("tiled")
+        );
+        let rig = Rig::new(&net, &yaml);
+        assert_eq!(rig.boot().await, (1, 1));
+        assert_eq!(rig.running(), ["mine", "tiled"]);
+
+        rig.refresh_every(REFRESH);
+        net.publish("usable", &["a"]);
+        until(|| rig.running() == ["a", "mine", "tiled"]).await;
+    }
+
+    /// Zero started logs is what makes the process exit with 1.
+    #[tokio::test]
+    async fn nothing_runs_without_a_catalog_or_local_logs() {
+        let net = FakeNet::start().await;
+        let rig = Rig::new(&net, "");
+        assert_eq!(rig.boot().await, (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_log_that_does_not_answer_at_startup_gets_a_watcher() {
+        let net = FakeNet::start().await;
+        net.publish("usable", &["down", "up"]);
+        net.reply("/down/ct/v1/get-sth", 503, "");
+        let rig = Rig::new(&net, "");
+        assert_eq!(rig.boot().await, (2, 0));
+        assert_eq!(rig.running(), ["down", "up"]);
     }
 }
