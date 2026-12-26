@@ -39,6 +39,9 @@ const BATCH: usize = 64;
 pub struct Batch {
     pub payloads: Vec<Utf8Bytes>,
     pub last_seq: Option<u64>,
+    /// The buffer does not reach back to `since`, so messages from before this
+    /// batch may be missing.
+    pub start_missing: bool,
     /// Entries that expired between the requested position and this batch.
     pub expired: u64,
 }
@@ -87,7 +90,10 @@ impl ResumeBuffer {
     pub fn since(&self, since: f64) -> Batch {
         let inner = self.inner.lock();
         let first = inner.entries.iter().position(|entry| entry.seen >= since);
-        inner.batch(first.unwrap_or(inner.entries.len()))
+        let mut batch = inner.batch(first.unwrap_or(inner.entries.len()));
+        let oldest = inner.entries.front();
+        batch.start_missing = !oldest.is_some_and(|entry| entry.seen <= since);
+        batch
     }
 
     /// The batch published after the entry numbered `seq`.
@@ -109,6 +115,7 @@ impl Inner {
         Batch {
             last_seq: entries.clone().last().map(|entry| entry.seq),
             payloads: entries.map(|entry| entry.payload.clone()).collect(),
+            start_missing: false,
             expired: 0,
         }
     }

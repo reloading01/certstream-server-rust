@@ -133,7 +133,76 @@ async fn without_since_or_without_a_buffer_only_live_messages_arrive() {
     tx.send(lite("live")).unwrap();
     off_tx.send(lite("live")).unwrap();
     assert_eq!(next_text(&mut plain).await, "live");
+    assert_eq!(next_text(&mut disabled).await, UNKNOWN_GAP);
     assert_eq!(next_text(&mut disabled).await, "live");
+}
+
+const UNKNOWN_GAP: &str = r#"{"message_type":"gap","dropped":null,"disconnecting":false}"#;
+
+/// The buffer cannot count what it no longer holds, so the client only learns
+/// that something is missing.
+#[tokio::test]
+async fn a_since_older_than_the_buffer_starts_with_a_gap() {
+    let buffer = ResumeBuffer::new(30).unwrap();
+    buffer.push(100.0, &Utf8Bytes::from_static("a"));
+    buffer.push(101.0, &Utf8Bytes::from_static("b"));
+    let (addr, tx) = serve(Some(buffer)).await;
+    for (since, first) in [("99.9", UNKNOWN_GAP), ("nan", UNKNOWN_GAP), ("100", "a")] {
+        let path = format!("/?since={since}");
+        let mut ws = Box::pin(client(addr, &path).await);
+        assert_eq!(next_text(&mut ws).await, first, "since={since}");
+    }
+
+    let (empty, _tx) = serve(ResumeBuffer::new(30)).await;
+    let mut ws = Box::pin(client(empty, "/?since=100").await);
+    assert_eq!(next_text(&mut ws).await, UNKNOWN_GAP);
+    drop(tx);
+}
+
+/// Only clients that sent `since` know about the message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_losses_are_announced_only_after_since() {
+    let buffer = ResumeBuffer::new(30).unwrap();
+    buffer.push(100.0, &Utf8Bytes::from_static("last seen"));
+    let (addr, tx) = serve(Some(buffer)).await;
+    let mut resumed = Box::pin(client(addr, "/?since=100").await);
+    let mut plain = Box::pin(client(addr, "/").await);
+    assert_eq!(next_text(&mut resumed).await, "last seen");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Neither client reads: the sockets fill and the 64-message channel laps.
+    const SENT: usize = 300;
+    for i in 0..SENT {
+        tx.send(lite(large(i))).unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let (mut received, mut dropped) = (0, 0);
+    loop {
+        let text = next_text(&mut resumed).await;
+        if text.contains("gap") {
+            let gap: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(gap["disconnecting"], false);
+            dropped += gap["dropped"].as_u64().unwrap() as usize;
+            continue;
+        }
+        received += 1;
+        if label(&text) == (SENT - 1).to_string() {
+            break;
+        }
+    }
+    assert!(dropped > 0);
+    assert_eq!(received + dropped, SENT);
+
+    let mut received = 0;
+    loop {
+        let text = next_text(&mut plain).await;
+        assert!(!text.contains("gap"), "sent to a client without since");
+        received += 1;
+        if label(&text) == (SENT - 1).to_string() {
+            break;
+        }
+    }
+    assert!(received < SENT);
 }
 
 /// Browsers and most libraries offer compression unasked. The shared
@@ -191,17 +260,29 @@ async fn messages_that_expire_during_the_replay_count_as_lost() {
     let payload = large(0);
     (0..1500).for_each(|_| buffer.push(100.0, &payload));
     let (addr, _tx) = serve(Some(Arc::clone(&buffer))).await;
-    let mut ws = Box::pin(client(addr, "/?since=0").await);
+    let mut ws = Box::pin(client(addr, "/?since=100").await);
 
     tokio::time::sleep(Duration::from_millis(100)).await;
     (0..1500).for_each(|_| buffer.push(101.0, &payload));
     tokio::time::sleep(Duration::from_millis(1100)).await;
     buffer.push(102.0, &Utf8Bytes::from_static("after the gap"));
 
-    let closed = async { while let Some(Ok(_)) = ws.next().await {} };
-    tokio::time::timeout(Duration::from_secs(5), closed)
+    let last = async {
+        let mut last = String::new();
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Text(text) = msg {
+                last = text.to_string();
+            }
+        }
+        last
+    };
+    let last = tokio::time::timeout(Duration::from_secs(5), last)
         .await
-        .expect("the client lost over 1000 messages and was not told");
+        .expect("a client that lost over 1000 messages is disconnected");
+    let gap: serde_json::Value = serde_json::from_str(&last).expect("the last message is a gap");
+    assert_eq!(gap["message_type"], "gap");
+    assert_eq!(gap["disconnecting"], true);
+    assert!(gap["dropped"].as_u64().unwrap() >= 1000, "{gap}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -209,7 +290,7 @@ async fn a_replay_hands_over_to_the_live_feed_without_repeats() {
     let buffer = ResumeBuffer::new(30).unwrap();
     (0..300).for_each(|i| buffer.push(100.0, &large(i)));
     let (addr, tx) = serve(Some(Arc::clone(&buffer))).await;
-    let mut ws = Box::pin(client(addr, "/?since=0").await);
+    let mut ws = Box::pin(client(addr, "/?since=100").await);
 
     // Published while the replay waits for the client to read.
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -232,7 +313,7 @@ async fn shutdown_does_not_wait_for_the_replay() {
     (0..1500).for_each(|_| buffer.push(100.0, &payload));
     let shutdown = CancellationToken::new();
     let (addr, _tx) = serve_until(Some(buffer), shutdown.clone()).await;
-    let mut ws = Box::pin(client(addr, "/?since=0").await);
+    let mut ws = Box::pin(client(addr, "/?since=100").await);
 
     next_text(&mut ws).await;
     shutdown.cancel();

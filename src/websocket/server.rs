@@ -38,6 +38,16 @@ use crate::resume::ResumeBuffer;
 
 static HEARTBEAT_JSON: &str = r#"{"message_type":"heartbeat"}"#;
 
+/// Tells a client that sent `since` how many messages it lost, or that some may
+/// be missing when they cannot be counted. Same fields as the SSE `gap` event.
+fn gap_message(dropped: Option<u64>, disconnecting: bool) -> Message {
+    let dropped = dropped.map_or("null".to_string(), |n| n.to_string());
+    let gap = format!(
+        r#"{{"message_type":"gap","dropped":{dropped},"disconnecting":{disconnecting}}}"#
+    );
+    Message::Text(gap.into())
+}
+
 /// Largest message or single frame a client may send. The server ignores client
 /// messages, so this only bounds what an unfinished one can make it hold.
 const MAX_CLIENT_MESSAGE: usize = 64 * 1024;
@@ -266,6 +276,8 @@ fn upgrade_with_resume(
     // The buffer does not know what a filter would have matched, and replayed
     // frames would desynchronise the shared deflate context.
     let resume = since.zip(state.resume.clone());
+    // Without a buffer nothing can be replayed, and the client has to know.
+    let mut resumed = since.map(|_| Resumed { start_missing: true });
     // Before the upgrade, so a rejected filter is an HTTP error the client
     // can read rather than an immediately-closed WebSocket.
     let feed = match state.subscribe_filtered(params, ip) {
@@ -295,7 +307,9 @@ fn upgrade_with_resume(
             // After subscribing, so nothing falls between the buffer and `rx`.
             let replay = resume.map(|(since, buffer)| {
                 metrics::counter!("certstream_ws_resume_requests").increment(1);
-                Replay::new(buffer, since, ip)
+                let (replay, start) = Replay::new(buffer, since, ip);
+                resumed = Some(start);
+                replay
             });
             Feed::Raw { rx, filtered, replay }
         }
@@ -318,7 +332,7 @@ fn upgrade_with_resume(
         let socket =
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
                 .await;
-        handle_socket(socket, feed, stream_type, state, ip, guard).await;
+        handle_socket(socket, feed, resumed, stream_type, state, ip, guard).await;
     });
 
     let mut response = Response::builder()
@@ -374,6 +388,11 @@ enum Feed {
     Deflate { seat: deflate::Seat, sync: DeflateSync },
 }
 
+/// A connection opened with `since`. Only these are sent gap messages.
+struct Resumed {
+    start_missing: bool,
+}
+
 /// Buffered messages still owed to a client that connected with `since`.
 struct Replay {
     buffer: Arc<ResumeBuffer>,
@@ -385,16 +404,18 @@ struct Replay {
 }
 
 impl Replay {
-    fn new(buffer: Arc<ResumeBuffer>, since: f64, client_ip: IpAddr) -> Self {
+    fn new(buffer: Arc<ResumeBuffer>, since: f64, client_ip: IpAddr) -> (Self, Resumed) {
         let batch = buffer.since(since);
-        Self {
+        let resumed = Resumed { start_missing: batch.start_missing };
+        let replay = Self {
             buffer,
             since,
             pending: batch.payloads.into_iter(),
             last_seq: batch.last_seq,
             replayed: 0,
             client_ip,
-        }
+        };
+        (replay, resumed)
     }
 
     /// `None` once the buffer holds nothing newer, with `rx` left at the
@@ -517,6 +538,7 @@ type Socket = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
 async fn handle_socket(
     socket: Socket,
     mut feed: Feed,
+    resumed: Option<Resumed>,
     stream_type: StreamType,
     state: Arc<AppState>,
     client_ip: IpAddr,
@@ -579,6 +601,10 @@ async fn handle_socket(
                 false
             }
         }
+    }
+
+    if resumed.as_ref().is_some_and(|r| r.start_missing) {
+        send_with_deadline(&mut sender, gap_message(None, false), WRITE_TIMEOUT).await;
     }
 
     loop {
@@ -645,7 +671,14 @@ async fn handle_socket(
                 if step.lost > 0 {
                     debug!(lagged = step.lost, ip = %client_ip, "client lagged, skipping messages");
                     metrics::counter!("certstream_ws_messages_lagged").increment(step.lost);
-                    if lag_window.record(std::time::Instant::now(), step.lost) {
+                    let over_budget = lag_window.record(std::time::Instant::now(), step.lost);
+                    let gap = gap_message(Some(step.lost), over_budget);
+                    if resumed.is_some()
+                        && !send_with_deadline(&mut sender, gap, WRITE_TIMEOUT).await
+                    {
+                        break;
+                    }
+                    if over_budget {
                         info!(
                             ip = %client_ip,
                             dropped = lag_window.dropped_in_window(),
