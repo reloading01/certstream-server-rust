@@ -380,8 +380,46 @@ pub(crate) enum FetchOutcome {
     /// Non-success HTTP status; for 429 the second field carries the
     /// canonicalized Retry-After backoff in ms.
     Http(reqwest::StatusCode, Option<u64>),
-    /// Transport/body error, stringified.
-    Net(String),
+    Net(FetchError),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum FetchError {
+    #[error(transparent)]
+    Request(#[from] reqwest::Error),
+    #[error("response body is larger than {0} bytes")]
+    TooLarge(usize),
+}
+
+impl FetchError {
+    /// Whether the log answers but not with this much in one response.
+    pub(crate) fn asked_too_much(&self) -> bool {
+        match self {
+            Self::Request(_) => false,
+            Self::TooLarge(_) => true,
+        }
+    }
+}
+
+/// Limit for everything but tiles and get-entries: heads, hash tiles, issuers.
+pub(crate) const MAX_SMALL_BODY_BYTES: usize = 1024 * 1024;
+
+/// Reads a body up to `limit` bytes, counted after `Content-Encoding` is
+/// undone, so a small response cannot expand past it.
+pub(crate) async fn read_body(
+    mut resp: reqwest::Response,
+    limit: usize,
+) -> Result<bytes::Bytes, FetchError> {
+    let expected = resp.content_length().unwrap_or(0).min(limit as u64);
+    let mut body = bytes::BytesMut::with_capacity(expected as usize);
+    while let Some(chunk) = resp.chunk().await? {
+        if body.len() + chunk.len() > limit {
+            tracing::warn!(url = %resp.url(), limit, "response body too large; rejecting it");
+            return Err(FetchError::TooLarge(limit));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.freeze())
 }
 
 use crate::api::{CachedCert, CertificateCache, LogTracker, ServerStats};

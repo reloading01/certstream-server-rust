@@ -83,6 +83,10 @@ pub fn parse_names_tile(body: Bytes) -> Vec<Option<NamesEntry>> {
         if line.is_empty() {
             continue;
         }
+        // One slot past a full tile is enough for the caller to reject it.
+        if out.len() > 256 {
+            break;
+        }
         let Ok(entry) = serde_json::from_slice::<TrimmedEntry>(line) else {
             out.push(None);
             continue;
@@ -229,6 +233,11 @@ mod tests {
         assert!(slots[1].is_none());
         assert!(slots[2].is_none());
         assert_eq!(names_at(&slots, 3), ["also-good.example"]);
+    }
+
+    #[test]
+    fn a_tile_with_too_many_lines_is_not_parsed_to_the_end() {
+        assert_eq!(entries(Bytes::from("{}\n".repeat(10_000))).len(), 257);
     }
 
     #[test]

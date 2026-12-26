@@ -131,7 +131,7 @@ impl HttpTileReader {
                     Fetched::Failed
                 };
             }
-            match resp.bytes().await {
+            match crate::ct::read_body(resp, crate::ct::MAX_SMALL_BODY_BYTES).await {
                 Ok(b) => Fetched::Body(b.to_vec()),
                 Err(_) => Fetched::Failed,
             }

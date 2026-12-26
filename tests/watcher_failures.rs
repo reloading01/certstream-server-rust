@@ -276,6 +276,20 @@ impl Watch {
     }
 }
 
+impl Watch {
+    /// Runs until the first failed request.
+    async fn fails(&self) {
+        let started = Instant::now();
+        while self.status().total_errors == 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(300),
+                "nothing failed"
+            );
+            tick().await;
+        }
+    }
+}
+
 const TICK: Duration = Duration::from_millis(100);
 
 /// Moves the paused clock by one tick. The runtime would skip to the next timer
@@ -587,5 +601,73 @@ async fn an_unusable_names_tile_falls_back_to_the_data_tiles() {
         };
         let watch = Watch::start(Kind::StaticCt, &log, Some(0), config);
         watch.reaches(2560, 60).await;
+    }
+}
+
+/// `body` compressed the way a log's CDN would send it.
+fn gzipped(body: Vec<u8>) -> Reply {
+    use std::io::Write as _;
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(&body).unwrap();
+    Reply::ok(gzip.finish().unwrap()).header("content-encoding", "gzip")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_compressed_tile_is_held_to_the_size_limit() {
+    let log = FakeLog::start(|host| {
+        move |_, path: &str| match path {
+            "/checkpoint" => Kind::StaticCt.head(&host, 256),
+            _ => gzipped(data_tile(256, 80_000)),
+        }
+    })
+    .await;
+    let config = CtLogConfig {
+        request_timeout_secs: 3600,
+        ..CtLogConfig::default()
+    };
+    let watch = Watch::start(Kind::StaticCt, &log, Some(0), config);
+    watch.fails().await;
+    assert_eq!(watch.index(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_oversized_entries_response_is_asked_for_in_smaller_parts() {
+    let leaf = "A".repeat(40_000);
+    let log = FakeLog::start(|host| {
+        move |_, path: &str| match path {
+            "/ct/v1/get-sth" => Kind::Rfc6962.head(&host, 1024),
+            _ => gzipped(entries(path, &leaf).1.body.to_vec()),
+        }
+    })
+    .await;
+    let config = CtLogConfig {
+        fetch_concurrency: 1,
+        request_timeout_secs: 3600,
+        ..CtLogConfig::default()
+    };
+    let watch = Watch::start(Kind::Rfc6962, &log, Some(0), config);
+    watch.reaches(1024, 1200).await;
+    assert_eq!(watch.status().total_errors, 1);
+    assert_eq!(log.times("end=511").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_oversized_head_is_rejected() {
+    for kind in [Kind::Rfc6962, Kind::StaticCt] {
+        let log = FakeLog::start(|host| {
+            move |_, _: &str| {
+                let mut head = kind.head(&host, 0).body.to_vec();
+                head.resize(8 * 1024 * 1024, b'\n');
+                gzipped(head)
+            }
+        })
+        .await;
+        let config = CtLogConfig {
+            request_timeout_secs: 3600,
+            ..CtLogConfig::default()
+        };
+        let watch = Watch::start(kind, &log, Some(0), config);
+        watch.fails().await;
+        assert_eq!(watch.status().last_success, None, "{kind:?}");
     }
 }

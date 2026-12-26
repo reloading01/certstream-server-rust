@@ -502,7 +502,8 @@ pub fn parse_tile_leaves(data: Bytes) -> Vec<TileLeaf> {
     let mut leaves = Vec::new();
     let mut offset = 0;
 
-    while offset < data.len() {
+    // One entry past a full tile is enough for the caller to reject it.
+    while offset < data.len() && leaves.len() <= 256 {
         match parse_one_leaf(&data, &mut offset) {
             Some(leaf) => leaves.push(leaf),
             None => break,
@@ -734,8 +735,10 @@ pub(super) async fn fetch_sth_tree_size(
         return Err(SthError::Other(format!("get-sth returned {status}")));
     }
 
-    resp.json::<SthResponse>()
+    let body = super::read_body(resp, super::MAX_SMALL_BODY_BYTES)
         .await
+        .map_err(|e| SthError::Other(e.to_string()))?;
+    serde_json::from_slice::<SthResponse>(&body)
         .map(|sth| sth.tree_size)
         .map_err(|e| SthError::Other(format!("failed to parse get-sth: {e}")))
 }
@@ -808,7 +811,7 @@ pub async fn fetch_issuer(
     let url = format!("{}/issuer/{}", base, hex);
 
     match client.get(&url).timeout(timeout).send().await {
-        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+        Ok(resp) if resp.status().is_success() => match super::read_body(resp, super::MAX_SMALL_BODY_BYTES).await {
             Ok(bytes) => match parse_certificate_with_options(&bytes, parse_opts) {
                 Some(leaf) => {
                     let cert = Arc::new(ChainCert::from(leaf));
@@ -844,7 +847,7 @@ pub async fn fetch_issuer(
 /// 256 entries × ~(8 KB cert + small chain) ≈ 2-3 MiB in normal traffic.
 /// 16 MiB gives ~5× headroom for chain-heavy precerts; anything larger is
 /// either a misconfigured operator or a gzip bomb. We refuse it.
-const MAX_DECOMPRESSED_TILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_DECOMPRESSED_TILE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Decompress gzipped tile data, capped at [`MAX_DECOMPRESSED_TILE_BYTES`].
 /// Returns borrowed data if not gzipped, or `Cow::Borrowed(&[])` if the
@@ -858,11 +861,11 @@ pub fn decompress_tile(data: &[u8]) -> Cow<'_, [u8]> {
     use std::io::Read as _;
     if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
         let decoder = GzDecoder::new(data);
-        let mut bounded = decoder.take(MAX_DECOMPRESSED_TILE_BYTES + 1);
+        let mut bounded = decoder.take(MAX_DECOMPRESSED_TILE_BYTES as u64 + 1);
         let mut decompressed = Vec::new();
         match bounded.read_to_end(&mut decompressed) {
             Ok(_) => {
-                if decompressed.len() as u64 > MAX_DECOMPRESSED_TILE_BYTES {
+                if decompressed.len() > MAX_DECOMPRESSED_TILE_BYTES {
                     warn!(
                         decompressed_size = decompressed.len(),
                         cap = MAX_DECOMPRESSED_TILE_BYTES,
@@ -915,9 +918,9 @@ fn spawn_tile_fetch(
             Ok(resp) => {
                 let status = resp.status();
                 if status.is_success() {
-                    match resp.bytes().await {
+                    match super::read_body(resp, MAX_DECOMPRESSED_TILE_BYTES).await {
                         Ok(b) => super::FetchOutcome::Body(b),
-                        Err(e) => super::FetchOutcome::Net(e.to_string()),
+                        Err(e) => super::FetchOutcome::Net(e),
                     }
                 } else {
                     let retry_after_ms = (status.as_u16() == 429)
@@ -925,7 +928,7 @@ fn spawn_tile_fetch(
                     super::FetchOutcome::Http(status, retry_after_ms)
                 }
             }
-            Err(e) => super::FetchOutcome::Net(e.to_string()),
+            Err(e) => super::FetchOutcome::Net(e.into()),
         }
     }))
 }
@@ -937,7 +940,7 @@ struct CheckpointReply {
     status: reqwest::StatusCode,
     /// Set for a 429 only.
     retry_after_ms: Option<u64>,
-    body: reqwest::Result<String>,
+    body: Result<String, super::FetchError>,
 }
 
 async fn fetch_checkpoint(
@@ -953,7 +956,9 @@ async fn fetch_checkpoint(
     Ok(CheckpointReply {
         status,
         retry_after_ms,
-        body: resp.text().await,
+        body: super::read_body(resp, super::MAX_SMALL_BODY_BYTES)
+            .await
+            .map(|b| String::from_utf8_lossy(&b).into_owned()),
     })
 }
 
@@ -1635,7 +1640,7 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                     break 'tile_loop;
                 }
                 super::FetchOutcome::Http(status, None) => Err(format!("HTTP {status}")),
-                super::FetchOutcome::Net(e) => Err(e),
+                super::FetchOutcome::Net(e) => Err(e.to_string()),
             };
             let raw_data = match fetched {
                 Ok(b) => {
@@ -2724,6 +2729,12 @@ mod tests {
         assert_eq!(leaves[2].submission_timestamp, 3000);
         assert!(leaves[2].is_precert);
         assert_eq!(&leaves[2].cert_der[..], b"precert");
+    }
+
+    #[test]
+    fn a_tile_with_too_many_entries_is_not_parsed_to_the_end() {
+        let tile = build_x509_entry(1, &[], &[]).repeat(10_000);
+        assert_eq!(parse_tile_leaves(Bytes::from(tile)).len(), 257);
     }
 
     #[test]

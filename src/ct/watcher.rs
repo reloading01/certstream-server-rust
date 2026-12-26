@@ -48,6 +48,9 @@ const CIRCUIT_CLOSED: u8 = 0;
 const CIRCUIT_OPEN: u8 = 1;
 const CIRCUIT_HALF_OPEN: u8 = 2;
 
+/// 32 KiB of JSON for each entry of a 1024 entry page.
+const MAX_ENTRIES_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 /// Full responses in a row before the get-entries window is grown by a
 /// quarter; growing rebuilds the pipeline, so it is not done on every response.
 const GROW_AFTER_FULL: u32 = 16;
@@ -662,9 +665,9 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                         Ok(resp) => {
                             let status = resp.status();
                             if status.is_success() {
-                                match resp.bytes().await {
+                                match super::read_body(resp, MAX_ENTRIES_BODY_BYTES).await {
                                     Ok(b) => super::FetchOutcome::Body(b),
-                                    Err(e) => super::FetchOutcome::Net(e.to_string()),
+                                    Err(e) => super::FetchOutcome::Net(e),
                                 }
                             } else {
                                 let retry_after_ms = (status.as_u16() == 429).then(|| {
@@ -673,7 +676,7 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                                 super::FetchOutcome::Http(status, retry_after_ms)
                             }
                         }
-                        Err(e) => super::FetchOutcome::Net(e.to_string()),
+                        Err(e) => super::FetchOutcome::Net(e.into()),
                     };
                     (start, end, outcome)
                 }
@@ -718,6 +721,11 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                     super::FetchOutcome::Net(e) => {
                         health.record_failure(config.unhealthy_threshold);
                         debug!(log = %log.description, error = %e, "failed to fetch entries");
+                        if e.asked_too_much() {
+                            let half = (end - batch_start).div_ceil(2);
+                            effective_batch = effective_batch.min(half.max(MIN_PAGE_BOUNDARY));
+                            full_streak = 0;
+                        }
                         sleep(health.get_backoff()).await;
                         break 'drain;
                     }
@@ -975,6 +983,10 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                     Err(ref e) => {
                         health.record_failure(config.unhealthy_threshold);
                         debug!(log = %log.description, error = %e, "failed to parse entries");
+                        #[cfg(feature = "simd")]
+                        if json_buf.capacity() > JSON_BUF_RETAIN_MAX {
+                            json_buf = Vec::new();
+                        }
                         sleep(health.get_backoff()).await;
                         break 'drain;
                     }
