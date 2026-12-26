@@ -150,12 +150,21 @@ fn load_hot_reloadable_config(
                 rate_limit: cfg.rate_limit.unwrap_or_else(|| current.rate_limit.clone()),
                 auth: cfg.auth.unwrap_or_else(|| current.auth.clone()),
             };
-            // A tokens list alone must not open a server that had auth on.
-            if config.auth.enabled != current.auth.enabled
-                && serde_yaml::from_str::<Value>(content)
-                    .is_ok_and(|y| y["auth"]["enabled"].is_null())
-            {
+            // A section that only sets a limit or the tokens must not switch
+            // off what was on.
+            let yaml = serde_yaml::from_str::<Value>(content).unwrap_or_default();
+            let unwritten = |section: &str, key: &str| yaml[section][key].is_null();
+            if unwritten("connection_limit", "enabled") {
+                config.connection_limit.enabled = current.connection_limit.enabled;
+            }
+            if unwritten("rate_limit", "enabled") {
+                config.rate_limit.enabled = current.rate_limit.enabled;
+            }
+            if unwritten("auth", "enabled") {
                 config.auth.enabled = current.auth.enabled;
+            }
+            if unwritten("auth", "header_name") {
+                config.auth.header_name = current.auth.header_name.clone();
             }
             let errors = resolve_access(
                 &mut config.connection_limit,
@@ -262,6 +271,26 @@ auth:
             );
             assert!(!load("auth: {enabled: false, tokens: [new]}\n").enabled);
         }
+    }
+
+    #[test]
+    fn a_section_without_its_switch_does_not_turn_it_off() {
+        let mut current = make_default_config();
+        current.connection_limit.enabled = true;
+        current.rate_limit.enabled = true;
+        current.auth.header_name = "X-Key".to_string();
+        let load = |yaml: &str| load_hot_reloadable_config(yaml, &current).unwrap();
+        let config = load(
+            "connection_limit: {per_ip_limit: 1}\nrate_limit: {max_tokens: 3}\nauth: {tokens: [a]}\n",
+        );
+        assert!(config.connection_limit.enabled);
+        assert_eq!(config.connection_limit.per_ip_limit, Some(1));
+        assert!(config.rate_limit.enabled);
+        assert_eq!(config.rate_limit.max_tokens, 3.0);
+        assert_eq!(config.auth.header_name, "X-Key");
+
+        let off = load("connection_limit: {enabled: false}\nrate_limit: {enabled: false}\n");
+        assert!(!off.connection_limit.enabled && !off.rate_limit.enabled);
     }
 
     #[test]
