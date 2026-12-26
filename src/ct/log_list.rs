@@ -199,12 +199,16 @@ impl CtLog {
     }
 }
 
+/// Operator name a custom log carries unless it inherits one from a discovered
+/// log.
+const UNATTRIBUTED_CUSTOM_OPERATOR: &str = "Custom";
+
 impl From<CustomCtLog> for CtLog {
     fn from(custom: CustomCtLog) -> Self {
         Self {
             description: custom.name,
             url: custom.url,
-            operator: "Custom".to_string(),
+            operator: UNATTRIBUTED_CUSTOM_OPERATOR.to_string(),
             operator_display: String::new(),
             log_type: LogType::Rfc6962,
             log_origin: None,
@@ -245,11 +249,10 @@ impl From<StaticCtLog> for CtLog {
 
 /// Give each override the operator name of the log it replaces.
 ///
-/// Outbound rate limits are keyed by operator, and `From<StaticCtLog>` stamps
-/// every local entry with [`UNATTRIBUTED_STATIC_OPERATOR`]. Left alone, all
-/// the overrides for one operator share a single bucket under a name that
-/// matches no `operator_rate_limits` key, while that operator's other logs
-/// sit in their own. An override that declares its own `operator` keeps it,
+/// Outbound rate limits are keyed by operator, and the `From` impls stamp every
+/// local entry with a generic name. Left alone, the overrides share a bucket
+/// under a name that matches no `operator_rate_limits` key, while the
+/// operator's other logs sit in their own. An override that declares its own `operator` keeps it,
 /// and one that replaces nothing keeps the generic name.
 pub fn inherit_operators(discovered: &[CtLog], overrides: &mut [CtLog]) {
     let by_id: HashMap<&str, (&str, &str)> = discovered
@@ -263,7 +266,9 @@ pub fn inherit_operators(discovered: &[CtLog], overrides: &mut [CtLog]) {
         .collect();
 
     for override_log in overrides {
-        if override_log.operator != UNATTRIBUTED_STATIC_OPERATOR {
+        if ![UNATTRIBUTED_STATIC_OPERATOR, UNATTRIBUTED_CUSTOM_OPERATOR]
+            .contains(&override_log.operator.as_str())
+        {
             continue;
         }
         if let Some((operator, display)) = override_log
@@ -534,7 +539,8 @@ pub struct DiscoveredLogs {
 /// Logs appearing in multiple catalogs are deduped by `log_id`; authority is the
 /// OR across sources (any authoritative source that lists a log makes it
 /// spawn-eligible). Custom logs are explicit operator intent: they are included
-/// even when no catalog could be read.
+/// even when no catalog could be read, and replace a catalog entry with the
+/// same log ID.
 pub async fn fetch_log_list(
     client: &Client,
     catalogs: &[Box<dyn SignedCatalog>],
@@ -638,7 +644,16 @@ pub async fn fetch_log_list(
         complete, "resolved CT logs from the catalogs"
     );
 
-    logs.extend(custom_logs.into_iter().map(CtLog::from));
+    let mut custom_logs: Vec<CtLog> = custom_logs.into_iter().map(CtLog::from).collect();
+    inherit_operators(&logs, &mut custom_logs);
+    logs.retain(|log| {
+        let configured = custom_logs.iter().any(|custom| custom.log_id == log.log_id);
+        if configured {
+            warn!(log = %log.description, "catalog log is also in custom_logs; using the custom_logs entry");
+        }
+        !configured
+    });
+    logs.extend(custom_logs);
 
     DiscoveredLogs { logs, complete }
 }

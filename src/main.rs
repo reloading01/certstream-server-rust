@@ -2466,4 +2466,32 @@ mod tests {
         let all = Rig::new(&net, "ct_log: {catalog_authority_overrides: {all: true}}");
         assert_eq!(resolved_url(&all, "id-a").await, Some(net.url("a")));
     }
+
+    /// A catalog that starts listing a log the operator already reads must not
+    /// stop refreshes, or the next startup.
+    #[tokio::test]
+    async fn a_custom_log_wins_over_its_new_catalog_entry() {
+        let net = FakeNet::start().await;
+        net.publish("usable", &["a"]);
+        let yaml = format!(
+            "custom_logs: [{{name: mine, url: '{}', expected_log_id: id-new}}]",
+            net.url("mine")
+        );
+        let rig = Rig::new(&net, &yaml);
+        rig.boot().await;
+        assert_eq!(rig.running(), ["a", "mine"]);
+
+        net.publish("usable", &["a", "b", "new"]);
+        rig.refresh_every(REFRESH);
+        until(|| rig.running() == ["a", "b", "mine"]).await;
+        assert_eq!(resolved_url(&rig, "id-new").await, Some(net.url("mine")));
+
+        let restarted = Rig::new(&net, &yaml);
+        assert_eq!(restarted.boot().await, (3, 0));
+        let operator = |name: &str| {
+            let logs = restarted.ctx.tracker.get_all();
+            logs.into_iter().find(|l| l.name == name).unwrap().operator
+        };
+        assert_eq!(operator("mine"), operator("a"), "they share a rate limit");
+    }
 }
