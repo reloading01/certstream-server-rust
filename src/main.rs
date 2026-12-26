@@ -1189,7 +1189,14 @@ async fn run_backfill(
         }
     };
     let mut logs = discovered.logs;
-    logs.extend(config.static_logs.iter().cloned().map(ct::CtLog::from));
+    let mut static_logs: Vec<ct::CtLog> = config
+        .static_logs
+        .iter()
+        .cloned()
+        .map(ct::CtLog::from)
+        .collect();
+    ct::inherit_operators(&logs, &mut static_logs);
+    logs.extend(static_logs);
 
     let target = match backfill::resolve_target(&logs, &args.log) {
         Ok(t) => t,

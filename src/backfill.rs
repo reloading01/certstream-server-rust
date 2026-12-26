@@ -57,18 +57,28 @@ impl BackfillReport {
 
 /// Pick the one log the request names. Ambiguity is an error rather than a
 /// guess: replaying the wrong log's index range produces plausible, wrong
-/// output.
+/// output. Of several entries for one log the last is used, so locally
+/// configured logs belong after the catalog's.
 pub fn resolve_target(logs: &[CtLog], want: &str) -> Result<CtLog, String> {
     let needle = want.trim().trim_end_matches('/').to_lowercase();
 
-    let matches: Vec<&CtLog> = logs
-        .iter()
-        .filter(|l| {
-            l.normalized_url().to_lowercase().trim_end_matches('/') == needle
-                || l.log_id.as_deref().is_some_and(|id| id == want)
-                || l.description.to_lowercase().contains(&needle)
-        })
-        .collect();
+    let mut matches: Vec<&CtLog> = Vec::new();
+    for hit in logs.iter().filter(|l| {
+        l.normalized_url().to_lowercase().trim_end_matches('/') == needle
+            || l.log_id.as_deref().is_some_and(|id| id == want)
+            || l.description.to_lowercase().contains(&needle)
+    }) {
+        let same_log = |l: &&CtLog| {
+            l.normalized_url() == hit.normalized_url()
+                || l.log_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty() && hit.log_id.as_deref() == Some(id))
+        };
+        let used = logs.iter().rfind(same_log).unwrap_or(hit);
+        if !matches.iter().any(|m| std::ptr::eq(*m, used)) {
+            matches.push(used);
+        }
+    }
 
     match matches.as_slice() {
         [] => Err(format!("no CT log matches `{want}`")),
@@ -602,6 +612,33 @@ mod tests {
         let err = resolve_target(&logs, "argon").unwrap_err();
         assert!(err.contains("matches 2 logs"), "{err}");
         assert!(resolve_target(&logs, "xenon").is_err());
+    }
+
+    /// A log in the catalog and in `static_logs` is one log, read as configured.
+    #[test]
+    fn a_configured_log_stands_for_its_catalog_entry() {
+        let mut listed = log("Argon 2026h1", "https://ct.example.com/argon2026h1/");
+        listed.log_id = Some("id-argon".into());
+        let mut by_id = static_log("https://mirror.example.com/argon");
+        by_id.log_id = Some("id-argon".into());
+        let by_url = static_log("https://ct.example.com/argon2026h1");
+        let other = log("Argon 2026h2", "https://ct.example.com/argon2026h2/");
+
+        for configured in [by_id, by_url] {
+            let logs = [listed.clone(), other.clone(), configured.clone()];
+            for want in [
+                listed.url.as_str(),
+                "id-argon",
+                "Argon 2026h1",
+                "tiled",
+                &configured.url,
+            ] {
+                let found = resolve_target(&logs, want).unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(found.url, configured.url, "{want}");
+                assert_eq!(found.log_type, LogType::StaticCt);
+            }
+            assert!(resolve_target(&logs, "argon").is_err());
+        }
     }
 
     #[tokio::test]
