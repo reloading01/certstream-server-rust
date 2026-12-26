@@ -639,10 +639,12 @@ async fn a_compressed_client_message_is_ignored() {
     }
     let mut frames = client_frame(0x41, 60_000);
     frames.extend([0x80, 0x81, 0, 0, 0, 0, 0xff]);
-    // The same with a two-byte length, and a ping that is only found if that
-    // length was read right.
+    // A two-byte length. The compressed message behind it is only found if
+    // that was read right.
     frames.extend([0xC1, 0xFE, 0x01, 0x02, 0, 0, 0, 0]);
     frames.extend([0; 0x0102]);
+    frames.extend([0xC1, 0x87, 0, 0, 0, 0]);
+    frames.extend(hello);
     frames.extend([0x89, 0x81, 0, 0, 0, 0, b'q']);
     frames.extend([0x88, 0x82, 0, 0, 0, 0, 0x03, 0xE8]);
     sock.write_all(&frames).unwrap();

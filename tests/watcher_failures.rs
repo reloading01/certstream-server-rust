@@ -492,7 +492,7 @@ async fn timeouts_that_are_not_about_the_size_do_not_shrink_the_requests() {
             "/ct/v1/get-sth" => Kind::Rfc6962.head(&host, 300 * at as u64),
             _ => {
                 let (_, reply) = entries(path, "AAAA");
-                let hangs = asked.fetch_add(1, SeqCst) % 25 == 0;
+                let hangs = asked.fetch_add(1, SeqCst).is_multiple_of(25);
                 reply.after(Duration::from_secs(if hangs { 3600 } else { 0 }))
             }
         }
