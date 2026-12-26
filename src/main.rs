@@ -939,6 +939,18 @@ fn reconcile_pool(
         .into_iter()
         .partition(|l| l.log_type == LogType::Rfc6962);
 
+    // First, because a new log may be listed at the address of an old one.
+    let stopped = if complete {
+        retire_absent(
+            pool,
+            &present,
+            config.ct_log.removed_log_policy,
+            log_tracker,
+        )
+    } else {
+        0
+    };
+
     let rfc_started = spawn_pool(
         "RFC 6962",
         config.ct_log.rfc6962_enabled,
@@ -964,17 +976,6 @@ fn reconcile_pool(
         if stagger { 100 } else { 0 },
         WorkerKind::StaticCt,
     );
-
-    let stopped = if complete {
-        retire_absent(
-            pool,
-            &present,
-            config.ct_log.removed_log_policy,
-            log_tracker,
-        )
-    } else {
-        0
-    };
 
     let running = |kind| pool.running.values().filter(|w| w.kind == kind).count();
     let rfc = running(WorkerKind::Rfc6962);
@@ -2699,6 +2700,35 @@ mod tests {
             logs.into_iter().find(|l| l.name == name).unwrap().operator
         };
         assert_eq!(operator("mine"), operator("a"), "they share a rate limit");
+    }
+
+    /// Without an ID only the address tells that both are the same log.
+    #[tokio::test]
+    async fn a_custom_log_without_an_id_is_not_read_twice() {
+        let net = FakeNet::start().await;
+        net.publish("usable", &["a", "new"]);
+        let yaml = format!("custom_logs: [{{name: mine, url: '{}/'}}]", net.url("new"));
+        let rig = Rig::new(&net, &yaml);
+        rig.boot().await;
+        assert_eq!(rig.running(), ["a", "mine"]);
+    }
+
+    #[tokio::test]
+    async fn a_log_that_takes_over_an_address_is_tracked() {
+        let net = FakeNet::start().await;
+        let rig = Rig::new(&net, "");
+        rig.reconcile(vec![test_log("old", &net.url("x"), Some("id-old"))]);
+        let new = test_log("new", &net.url("x"), Some("id-new"));
+        assert_eq!(rig.reconcile(vec![new]), (1, 1));
+        assert_eq!(rig.running(), ["new"]);
+        let tracked: Vec<_> = rig
+            .ctx
+            .tracker
+            .get_all()
+            .into_iter()
+            .map(|l| l.name)
+            .collect();
+        assert_eq!(tracked, ["new"]);
     }
 
     /// The catalog's address for a log may be dead or change at any time; the one

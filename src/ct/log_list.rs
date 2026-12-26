@@ -670,7 +670,10 @@ pub async fn fetch_log_list(
     let mut custom_logs: Vec<CtLog> = custom_logs.into_iter().map(CtLog::from).collect();
     inherit_operators(&logs, &mut custom_logs);
     logs.retain(|log| {
-        let configured = custom_logs.iter().any(|custom| custom.log_id == log.log_id);
+        let configured = custom_logs.iter().any(|custom| match &custom.log_id {
+            Some(_) => custom.log_id == log.log_id,
+            None => custom.normalized_url() == log.normalized_url(),
+        });
         if configured {
             warn!(log = %log.description, "catalog log is also in custom_logs; using the custom_logs entry");
         }
