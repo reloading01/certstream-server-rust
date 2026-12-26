@@ -102,7 +102,7 @@ jobs:
   # (emulating arm64 under QEMU took about two hours), pushed by digest and then
   # joined into one multi-platform manifest by the docker-manifest job.
   docker:
-    needs: build
+    needs: [build, checks]
     if: |
       (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
       (github.event_name == 'workflow_dispatch')
