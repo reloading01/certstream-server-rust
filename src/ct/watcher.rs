@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tracing::{debug, error, info};
 
-use super::static_ct::fetch_sth_tree_size;
+use super::static_ct::{SthError, fetch_sth_tree_size};
 use super::{
     CtLog, ParseOptions, WatcherContext, broadcast_cert, build_cached_cert,
     parse_leaf_input_with_options,
@@ -240,8 +240,11 @@ impl LogHealth {
         s.current_backoff_ms = backoff_ms;
     }
 
+    /// Whether to go on without waiting for a recovery. An unhealthy log keeps
+    /// that status for `healthy_threshold` successes, but is read from the first.
     pub fn is_healthy(&self) -> bool {
-        self.inner.lock().status != HealthStatus::Unhealthy
+        let s = self.inner.lock();
+        s.status != HealthStatus::Unhealthy || s.consecutive_successes > 0
     }
 
     pub fn total_errors(&self) -> u64 {
@@ -327,11 +330,6 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
     use backon::{ExponentialBuilder, Retryable};
     use serde::Deserialize;
     use tokio::time::sleep;
-
-    #[derive(Debug, Deserialize)]
-    struct SthResponse {
-        tree_size: u64,
-    }
 
     #[derive(Debug, Deserialize)]
     struct EntriesResponse {
@@ -488,6 +486,9 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
         sink.acks.resume_at(&base_url, current_index);
     }
 
+    // Whether the log has been asked since it became unhealthy.
+    let mut probed = false;
+
     loop {
         if shutdown.is_cancelled() {
             info!(log = %log.description, "shutdown signal received");
@@ -500,83 +501,49 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
             continue;
         }
 
-        if !health.is_healthy() {
+        let was_unhealthy = !health.is_healthy();
+        if was_unhealthy {
             // Upstream-transient state. Status is exposed via /health/deep and the
             // certstream_log_health_checks_failed counter; the per-iteration log
             // line only adds value to live debugging, so emit at debug.
             debug!(log = %log.description, errors = health.total_errors(), "log is unhealthy, waiting for recovery check");
-            sleep(Duration::from_secs(config.health_check_interval_secs)).await;
-
-            // The status has to be inspected, not just the transport result:
-            // treating a 5xx or 429 as healthy sends the watcher straight back
-            // into the get-entries loop, which fails again, and the log
-            // oscillates between healthy and unhealthy without ever backing
-            // off.
-            match client.get(&sth_url).timeout(timeout).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    health.record_success(config.healthy_threshold);
-                    info!(log = %log.description, "health check passed, resuming");
-                }
-                Ok(resp) => {
-                    health.record_failure(config.unhealthy_threshold);
-                    debug!(
-                        log = %log.description,
-                        status = %resp.status(),
-                        "health check returned non-success, staying disabled"
-                    );
-                    metrics::counter!("certstream_log_health_checks_failed").increment(1);
-                    continue;
-                }
-                Err(e) => {
-                    health.record_failure(config.unhealthy_threshold);
-                    debug!(log = %log.description, error = %e, "health check failed, staying disabled");
-                    metrics::counter!("certstream_log_health_checks_failed").increment(1);
-                    continue;
-                }
+            // The backoff after the last failure has been waited out already.
+            if probed {
+                sleep(Duration::from_secs(config.health_check_interval_secs)).await;
             }
         }
+        probed = was_unhealthy;
 
-        let tree_size = match client.get(&sth_url).timeout(timeout).send().await {
-            Ok(resp) => {
-                if !resp.status().is_success() {
-                    let status = resp.status();
-                    if status.as_u16() == 429 {
-                        let retry_after_ms =
-                            super::normalize::parse_retry_after(resp.headers(), &log.description);
-                        health.record_rate_limit(retry_after_ms);
-                        super::note_rate_limited(&rate_limiter);
-                        metrics::counter!(
-                            "certstream_ct_log_rate_limited_total",
-                            "log" => log_name.clone(),
-                            "source_id" => source_id.clone(),
-                            "log_type" => "rfc6962"
-                        )
-                        .increment(1);
-                        debug!(log = %log.description, retry_after_ms, "rate limited on get-sth, backing off");
-                    } else {
-                        health.record_failure(config.unhealthy_threshold);
-                        debug!(log = %log.description, status = %status, "get-sth returned error");
-                    }
-                    sleep(health.get_backoff()).await;
-                    continue;
-                }
-                match resp.json::<SthResponse>().await {
-                    Ok(sth) => sth.tree_size,
-                    Err(e) => {
-                        health.record_failure(config.unhealthy_threshold);
-                        debug!(log = %log.description, error = %e, "failed to parse tree size");
-                        sleep(health.get_backoff()).await;
-                        continue;
-                    }
-                }
+        let head = fetch_sth_tree_size(&client, &sth_url, timeout, &log.description).await;
+        let tree_size = match head {
+            Ok(size) => size,
+            Err(SthError::RateLimited(retry_after_ms)) => {
+                health.record_rate_limit(retry_after_ms);
+                super::note_rate_limited(&rate_limiter);
+                metrics::counter!(
+                    "certstream_ct_log_rate_limited_total",
+                    "log" => log_name.clone(),
+                    "source_id" => source_id.clone(),
+                    "log_type" => "rfc6962"
+                )
+                .increment(1);
+                debug!(log = %log.description, retry_after_ms, "rate limited on get-sth, backing off");
+                sleep(health.get_backoff()).await;
+                continue;
             }
-            Err(e) => {
+            Err(SthError::Other(e)) => {
+                if was_unhealthy {
+                    metrics::counter!("certstream_log_health_checks_failed").increment(1);
+                }
                 health.record_failure(config.unhealthy_threshold);
                 debug!(log = %log.description, error = %e, "failed to get tree size");
                 sleep(health.get_backoff()).await;
                 continue;
             }
         };
+        if was_unhealthy {
+            info!(log = %log.description, "health check passed, resuming");
+        }
 
         // Replicas behind a load balancer serve heads of different ages, so a
         // smaller tree_size is routine. Entries below it are published, so read

@@ -1254,6 +1254,8 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
     // A checkpoint request sent while the drain keeps reading; the poll below
     // uses its response instead of sending one.
     let mut head_prefetch: Option<AbortOnDropHandle<reqwest::Result<CheckpointReply>>> = None;
+    // Whether the log has been asked since it became unhealthy.
+    let mut probed = false;
 
     loop {
         if shutdown.is_cancelled() {
@@ -1275,8 +1277,12 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
             // Status surfaced via /health/deep + the certstream_log_health_*
             // counters; the per-iteration log line is debug-only.
             debug!(log = %log.description, errors = health.total_errors(), "static CT log is unhealthy, waiting for recovery");
-            sleep(Duration::from_secs(config.health_check_interval_secs)).await;
+            // The backoff after the last failure has been waited out already.
+            if probed {
+                sleep(Duration::from_secs(config.health_check_interval_secs)).await;
+            }
         }
+        probed = was_unhealthy;
 
         // Named `raw` because the monotonicity guard below wants the head as
         // reported; on the get-sth path it is already floored to a full tile,

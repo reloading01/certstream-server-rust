@@ -126,6 +126,13 @@ enum Kind {
 }
 
 impl Kind {
+    fn head_path(self) -> &'static str {
+        match self {
+            Self::Rfc6962 => "/ct/v1/get-sth",
+            Self::StaticCt => "/checkpoint",
+        }
+    }
+
     fn head(self, host: &str, tree_size: u64) -> Reply {
         match self {
             Self::Rfc6962 => Reply::ok(format!("{{\"tree_size\":{tree_size}}}")),
@@ -345,6 +352,65 @@ async fn failures_spread_over_an_idle_log_do_not_add_up() {
     }
 }
 
+/// A head that answers says nothing about the entries behind it.
+#[tokio::test(start_paused = true)]
+async fn a_log_whose_entries_always_fail_is_asked_less_and_less() {
+    for (kind, part) in [(Kind::Rfc6962, "get-entries"), (Kind::StaticCt, "/tile/")] {
+        let log = FakeLog::start(|host| {
+            move |_, path: &str| match path {
+                _ if path == kind.head_path() => kind.head(&host, 100_000),
+                _ => Reply::status(500),
+            }
+        })
+        .await;
+        let config = CtLogConfig {
+            fetch_concurrency: 1,
+            ..CtLogConfig::default()
+        };
+        let watch = Watch::start(kind, &log, Some(0), config);
+        secs(600).await;
+        let failed = log.times(part);
+        assert!(failed.len() <= 10, "{kind:?}: asked at {failed:.0?}");
+        assert_eq!(watch.status().status, "unhealthy", "{kind:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_outage_is_not_waited_out_twice() {
+    for kind in [Kind::Rfc6962, Kind::StaticCt] {
+        let log = FakeLog::start(|host| {
+            move |at, path: &str| match path {
+                _ if at < 32.0 => Reply::status(503),
+                _ if path == kind.head_path() => {
+                    kind.head(&host, if at < 64.0 { 1280 } else { 1536 })
+                }
+                _ if kind == Kind::StaticCt => Reply::ok(data_tile(256, 4)),
+                _ => entries(path, "AAAA").1,
+            }
+        })
+        .await;
+        let watch = Watch::start(kind, &log, Some(1024), CtLogConfig::default());
+        let read_after = watch.reaches(1280, 200).await;
+        assert!(read_after < 64.0, "{kind:?}: read after {read_after:.0} s");
+        let next = watch.reaches(1536, 200).await;
+        assert!(next < 6.0, "{kind:?}: next read {next:.0} s later");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dead_log_is_probed_every_two_minutes() {
+    for kind in [Kind::Rfc6962, Kind::StaticCt] {
+        let log = FakeLog::start(|_| |_, _: &str| Reply::status(503)).await;
+        let _watch = Watch::start(kind, &log, Some(1024), CtLogConfig::default());
+        secs(600).await;
+        let asked = log.times("");
+        assert!(
+            asked[6..].windows(2).all(|w| w[1] - w[0] >= 119.0),
+            "{kind:?}: {asked:.0?}"
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn retry_after_is_kept_while_looking_for_the_start() {
     for kind in [Kind::Rfc6962, Kind::StaticCt] {
@@ -391,7 +457,6 @@ async fn a_tile_that_never_decodes_turns_the_log_unhealthy() {
     .await;
     let watch = Watch::start(Kind::StaticCt, &log, Some(0), CtLogConfig::default());
     secs(60).await;
-    println!("{} requests in 60 s", log.times("").len());
     assert_eq!(watch.index(), 512);
     assert_eq!(watch.status().status, "unhealthy");
 }
