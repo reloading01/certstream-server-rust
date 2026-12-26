@@ -257,12 +257,13 @@ fn label(text: &str) -> &str {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn messages_that_expire_during_the_replay_count_as_lost() {
     let buffer = ResumeBuffer::new(1).unwrap();
-    let payload = large(0);
+    // More than the socket holds, less than the buffer's byte limit.
+    let payload = Utf8Bytes::from("x".repeat(20_000));
     (0..1500).for_each(|_| buffer.push(100.0, &payload));
     let (addr, _tx) = serve(Some(Arc::clone(&buffer))).await;
     let mut ws = Box::pin(client(addr, "/?since=100").await);
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    next_text(&mut ws).await;
     (0..1500).for_each(|_| buffer.push(101.0, &payload));
     tokio::time::sleep(Duration::from_millis(1100)).await;
     buffer.push(102.0, &Utf8Bytes::from_static("after the gap"));
