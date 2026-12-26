@@ -48,6 +48,7 @@ docker compose up --no-start && docker compose cp state.json certstream-server-r
 
 **Clients**
 
+- A message over 31 KB that hardly compresses, such as a certificate with a hundred random names, could lose its last bytes and break the stream of every compressing client of that format at once. They were cut off with close code 1002, `decompression failed`. This was possible since v1.7.0.
 - A WebSocket client that misses 1000 messages within a minute gets close code 1008, `too many messages missed`; the connection used to end without one. This now covers compressed connections. A stopping server sends 1001. A client message over 64 KiB closes the connection with 1009.
 - One public address can open 32 different filters. More get a 400, as does a filter term longer than a domain name can be (253 characters). Per-IP limits count an IPv6 /64 as one client. With `trusted_proxies` set, the account limit headers are accepted only from those proxies.
 - `signature_algorithm` names the real hash of RSA-PSS certificates, which were all shown as SHA-256.
