@@ -194,6 +194,9 @@ fn the_default_config_path_may_be_absent_but_not_unusable() {
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.contains("config.yaml"), "{stderr}");
 
+    std::fs::write(&path, b"auth: {tokens: [\xff]}\n").unwrap();
+    assert_eq!(run().0, Some(1));
+
     std::fs::remove_file(&path).unwrap();
     assert_eq!(run().0, Some(0));
 

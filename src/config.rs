@@ -11,14 +11,19 @@ use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
 
 /// Applies `CERTSTREAM_*` variables over the YAML values and collects what was
-/// wrong with either. A blank variable counts as unset: an undefined `${VAR}`
-/// in a compose file reaches the server as an empty string.
+/// wrong with either.
 struct EnvOverrides {
     vars: BTreeMap<String, String>,
     read: BTreeSet<&'static str>,
     errors: Vec<ConfigValidationError>,
     warnings: Vec<ConfigValidationError>,
 }
+
+/// Lists with a default, documented as emptied by a blank variable.
+const BLANK_EMPTIES: [&str; 2] = [
+    "CERTSTREAM_CT_LOG_FORCE_HTTP1_OPERATORS",
+    "CERTSTREAM_CT_LOG_OPERATOR_RATE_LIMITS",
+];
 
 impl EnvOverrides {
     fn from_process() -> Self {
@@ -34,7 +39,11 @@ impl EnvOverrides {
         Self {
             vars: vars
                 .into_iter()
-                .filter(|(name, value)| name.starts_with("CERTSTREAM_") && !value.trim().is_empty())
+                // An undefined `${VAR}` in a compose file arrives blank.
+                .filter(|(name, value)| {
+                    name.starts_with("CERTSTREAM_")
+                        && (!value.trim().is_empty() || BLANK_EMPTIES.contains(&name.as_str()))
+                })
                 .map(|(name, value)| (name, value.trim().to_string()))
                 .collect(),
             read: BTreeSet::new(),
@@ -113,7 +122,9 @@ impl EnvOverrides {
         self.set_flag(&mut auth.enabled, "CERTSTREAM_AUTH_ENABLED");
         self.set_list(&mut auth.tokens, "CERTSTREAM_AUTH_TOKENS");
         self.set(&mut auth.header_name, "CERTSTREAM_AUTH_HEADER_NAME");
-        auth.tokens.retain(|token| !token.trim().is_empty());
+        // Compose list syntax and `--env-file` pass quotes through.
+        auth.tokens
+            .retain(|token| !token.trim().trim_matches(['"', '\'']).is_empty());
     }
 
     /// Call after every setting has been read.
@@ -975,7 +986,7 @@ fn default_cache_capacity() -> usize {
 pub struct AuthConfig {
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_tokens")]
     pub tokens: Vec<String>,
     #[serde(default = "default_header_name")]
     pub header_name: String,
@@ -989,6 +1000,14 @@ impl Default for AuthConfig {
             header_name: default_header_name(),
         }
     }
+}
+
+/// Skips `null` entries, which would otherwise read as the token "null", and
+/// keeps the offending value, possibly a token, out of the error.
+fn deserialize_tokens<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Option::<Vec<Option<String>>>::deserialize(d)
+        .map(|tokens| tokens.into_iter().flatten().flatten().collect())
+        .map_err(|_| serde::de::Error::custom("tokens must be a list of strings"))
 }
 
 fn default_header_name() -> String {
@@ -1238,7 +1257,7 @@ impl Config {
         mut env: EnvOverrides,
     ) -> Self {
         let mut host = Ipv4Addr::UNSPECIFIED.into();
-        if let Some(raw) = yaml_config.host {
+        if let Some(raw) = yaml_config.host.filter(|raw| !raw.trim().is_empty()) {
             match parse_host(&raw) {
                 Some(parsed) => host = parsed,
                 None => env.errors.push(ConfigValidationError {
@@ -1648,9 +1667,8 @@ impl Config {
         }
     }
 
-    /// Reads the file named by `CERTSTREAM_CONFIG`, or else the first default
-    /// path that exists. A file that is there but unusable is an error: the
-    /// defaults have no auth and no limits.
+    /// Reads `CERTSTREAM_CONFIG`, or else the first default path that exists. An
+    /// unusable file is an error: the defaults have no auth and no limits.
     fn load_yaml(env: &mut EnvOverrides) -> (YamlConfig, Option<String>) {
         let explicit = env.text("CERTSTREAM_CONFIG");
         let candidates = match &explicit {
@@ -1789,8 +1807,22 @@ mod tests {
     }
 
     #[test]
+    fn a_blank_variable_empties_the_lists_documented_to_allow_it() {
+        let blank = BLANK_EMPTIES.map(|name| (name, ""));
+        let ct_log = load_with("blank-lists", "", &blank).ct_log;
+        assert!(ct_log.force_http1_operators.is_empty());
+        assert!(ct_log.operator_rate_limits.is_empty());
+    }
+
+    #[test]
+    fn a_token_of_the_wrong_type_is_not_repeated_in_the_error() {
+        let error = serde_yaml::from_str::<AuthConfig>("tokens: s3cret").unwrap_err();
+        assert!(!error.to_string().contains("s3cret"), "{error}");
+    }
+
+    #[test]
     fn blank_tokens_are_dropped_from_every_source() {
-        let yaml = "auth: {enabled: true, tokens: [s3cret, '', ' ']}\n";
+        let yaml = "auth: {enabled: true, tokens: [s3cret, '', ' ', null, ~]}\n";
         assert_eq!(load_with("blank-yaml", yaml, &[]).auth.tokens, ["s3cret"]);
         let env = [("CERTSTREAM_AUTH_TOKENS", "a, ,b,")];
         assert_eq!(load_with("blank-env", yaml, &env).auth.tokens, ["a", "b"]);
@@ -1799,6 +1831,7 @@ mod tests {
             ("auth: {enabled: true}\n", ""),
             ("auth: {enabled: true, tokens: ['']}\n", ""),
             ("auth: {enabled: true, tokens: [s3cret]}\n", ","),
+            ("auth: {enabled: true, tokens: [s3cret]}\n", "\"\""),
         ] {
             let config = load_with("no-token", yaml, &[("CERTSTREAM_AUTH_TOKENS", tokens)]);
             let errors = config.validate().unwrap_err();
