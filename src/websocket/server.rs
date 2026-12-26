@@ -9,8 +9,11 @@ use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
 use futures_util::{SinkExt, StreamExt};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{ready, Context, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::broadcast;
 use tokio::time::{interval, timeout};
 use tokio_tungstenite::tungstenite::{
@@ -329,9 +332,13 @@ fn upgrade_with_resume(
             .read_buffer_size(READ_BUFFER_SIZE)
             .max_message_size(Some(MAX_CLIENT_MESSAGE))
             .max_frame_size(Some(MAX_CLIENT_MESSAGE));
-        let socket =
-            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
-                .await;
+        let io = ClientFrames {
+            io: TokioIo::new(upgraded),
+            compressed,
+            head: Vec::new(),
+            rest: 0,
+        };
+        let socket = WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await;
         handle_socket(socket, feed, resumed, stream_type, state, ip, guard).await;
     });
 
@@ -544,7 +551,82 @@ fn compressed_text(payload: Bytes) -> Message {
     Message::Frame(frame)
 }
 
-type Socket = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
+/// Clears the compression bit of the client's data frames, which tungstenite
+/// rejects. Marked binary, a payload is never decoded, only bounded in size.
+struct ClientFrames {
+    io: TokioIo<hyper::upgrade::Upgraded>,
+    /// Whether permessage-deflate was negotiated.
+    compressed: bool,
+    /// The start of a frame whose length is not known yet.
+    head: Vec<u8>,
+    /// What is left of the current frame after its length.
+    rest: u64,
+}
+
+impl ClientFrames {
+    fn clear_compression_bit(&mut self, mut bytes: &mut [u8]) {
+        while !bytes.is_empty() {
+            if self.rest > 0 {
+                let n = self.rest.min(bytes.len() as u64);
+                self.rest -= n;
+                bytes = &mut bytes[n as usize..];
+                continue;
+            }
+            if self.head.is_empty() && matches!(bytes[0] & 0x4F, 0x41 | 0x42) {
+                bytes[0] = bytes[0] & 0xB0 | 0x02;
+            }
+            self.head.push(bytes[0]);
+            bytes = &mut bytes[1..];
+
+            let payload = match self.head[..] {
+                [_, len, a, b] if len & 0x7F == 126 => u16::from_be_bytes([a, b]).into(),
+                [_, len, a, b, c, d, e, f, g, h] if len & 0x7F == 127 => {
+                    u64::from_be_bytes([a, b, c, d, e, f, g, h])
+                }
+                [_, len] if len & 0x7F < 126 => (len & 0x7F).into(),
+                _ => continue,
+            };
+            let mask = if self.head[1] & 0x80 == 0 { 0 } else { 4 };
+            self.rest = payload.saturating_add(mask);
+            self.head.clear();
+        }
+    }
+}
+
+impl AsyncRead for ClientFrames {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut self.io).poll_read(cx, buf))?;
+        if self.compressed {
+            self.clear_compression_bit(&mut buf.filled_mut()[before..]);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for ClientFrames {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+type Socket = WebSocketStream<ClientFrames>;
 
 async fn handle_socket(
     socket: Socket,

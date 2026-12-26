@@ -574,3 +574,57 @@ async fn a_client_close_is_answered_with_a_close() {
     assert!(closed);
     assert!(received.ends_with(&[0x88, 0x02, 0x03, 0xE8]), "got {received:?}");
 }
+
+/// Whoever negotiates permessage-deflate may compress what it sends, and
+/// Python's `websockets` does so by default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compressed_client_message_is_ignored() {
+    let h = Harness::start().await;
+    let deflate = "\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n";
+    let request = ws_request(h.addr).replace("\r\n\r\n", deflate);
+    let mut sock = connect(h.addr, &request);
+    assert!(read_response_head(&mut sock).contains("permessage-deflate"));
+    sock.set_nodelay(true).unwrap();
+
+    // "Hello" compressed (RFC 7692, 7.2.3.1), one byte per write and with a
+    // ping behind it, then a compressed message in two fragments.
+    let hello = [0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00];
+    let mut frames = vec![0xC1, 0x87, 0, 0, 0, 0];
+    frames.extend(hello);
+    frames.extend([0x89, 0x81, 0, 0, 0, 0, b'p']);
+    for byte in frames {
+        sock.write_all(&[byte]).unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let mut frames = client_frame(0x41, 60_000);
+    frames.extend([0x80, 0x81, 0, 0, 0, 0, 0xff]);
+    frames.extend([0x88, 0x82, 0, 0, 0, 0, 0x03, 0xE8]);
+    sock.write_all(&frames).unwrap();
+
+    let (received, closed) =
+        tokio::task::spawn_blocking(move || read_until_end(&mut sock, Duration::from_secs(3)))
+            .await
+            .unwrap();
+    assert!(closed);
+    assert!(received.windows(3).any(|w| w == [0x8A, 0x01, b'p']), "no pong in {received:?}");
+    assert!(received.ends_with(&[0x88, 0x02, 0x03, 0xE8]), "got {received:?}");
+}
+
+/// The size limit applies to a compressed message as well, and without the
+/// extension the compression bit stays a protocol error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compressed_client_message_is_held_to_the_same_rules() {
+    let h = Harness::start().await;
+    let deflate = "\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n";
+    let compressed = ws_request(h.addr).replace("\r\n\r\n", deflate);
+    for (request, frame) in [
+        (compressed, &client_frame(0xC1, 10_000_000)[..14]),
+        (ws_request(h.addr), &client_frame(0xC1, 200)[..]),
+    ] {
+        let mut sock = connect(h.addr, &request);
+        assert!(read_response_head(&mut sock).starts_with("HTTP/1.1 101"));
+        sock.write_all(frame).unwrap();
+        let end = move || read_until_end(&mut sock, Duration::from_secs(3)).1;
+        assert!(tokio::task::spawn_blocking(end).await.unwrap(), "still open: {request}");
+    }
+}
