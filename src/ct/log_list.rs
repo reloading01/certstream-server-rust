@@ -5,7 +5,7 @@ use futures::future::join_all;
 use reqwest::Client;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -409,12 +409,13 @@ fn parse_list(bytes: &[u8], source_name: &str) -> Vec<CtLog> {
     };
 
     let mut out = Vec::new();
+    let mut unknown = BTreeSet::new();
     for op in response.operators {
-        count_unknown_fields(source_name, &op._other);
+        count_unknown_fields(source_name, op._other, &mut unknown);
         let operator = normalize_operator(&op.name);
         let operator_display = op.name.clone();
         for raw in op.logs {
-            count_unknown_fields(source_name, &raw._other);
+            count_unknown_fields(source_name, raw._other, &mut unknown);
             count_unknown_state_enum(source_name, raw.state.as_ref());
             let url = normalize_url(&raw.url);
             out.push(CtLog {
@@ -435,7 +436,7 @@ fn parse_list(bytes: &[u8], source_name: &str) -> Vec<CtLog> {
             });
         }
         for raw in op.tiled_logs {
-            count_unknown_fields(source_name, &raw._other);
+            count_unknown_fields(source_name, raw._other, &mut unknown);
             count_unknown_state_enum(source_name, raw.state.as_ref());
             let url = normalize_url(&raw.monitoring_url);
             out.push(CtLog {
@@ -456,6 +457,9 @@ fn parse_list(bytes: &[u8], source_name: &str) -> Vec<CtLog> {
             });
         }
     }
+    if !unknown.is_empty() {
+        warn!(catalog_source = source_name, fields = ?unknown, "unknown catalog fields (ignored)");
+    }
     out
 }
 
@@ -469,16 +473,20 @@ fn named(description: String, url: &str) -> String {
     }
 }
 
-/// Count each unknown top-level key once, with the raw name in a WARN log (the
-/// forensic surface) but NEVER as a metric label (unbounded by construction).
-fn count_unknown_fields(source_name: &str, other: &HashMap<String, IgnoredAny>) {
-    for key in other.keys() {
+/// Counts every unknown key and collects their names for one log line. A name
+/// is never a metric label: the catalog decides how many there are.
+fn count_unknown_fields(
+    source_name: &str,
+    other: HashMap<String, IgnoredAny>,
+    names: &mut BTreeSet<String>,
+) {
+    for key in other.into_keys() {
         metrics::counter!(
             "certstream_catalog_unknown_field_total",
             "catalog_source" => source_name.to_string()
         )
         .increment(1);
-        warn!(catalog_source = source_name, field = %key, "unknown catalog field (ignored)");
+        names.insert(key);
     }
 }
 

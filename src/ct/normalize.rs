@@ -1,5 +1,5 @@
 use reqwest::header::HeaderMap;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::watcher::LogHealth;
 
@@ -63,7 +63,7 @@ pub(super) fn parse_retry_after(headers: &HeaderMap, log_description: &str) -> u
             "direction" => "min"
         )
         .increment(1);
-        warn!(
+        debug!(
             log = %log_description,
             requested_ms,
             clamped_ms = MIN_RETRY_AFTER_MS,
