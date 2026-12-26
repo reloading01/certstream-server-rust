@@ -2367,14 +2367,14 @@ mod tests {
             (started, stopped)
         }
 
-        fn refresh_every(&self, interval: Duration) {
+        fn refresh_every(&self, interval: impl Into<Option<Duration>>) {
             spawn_log_refresh(
                 self.config.clone(),
                 self.ctx.clone(),
                 self.transport.clone(),
                 self.pool.clone(),
                 self.catalogs(),
-                Some(interval),
+                interval.into(),
                 self.complete.get(),
             );
         }
@@ -2512,6 +2512,24 @@ mod tests {
         rig.refresh_every(REFRESH);
         net.publish("usable", &["a"]);
         until(|| rig.running() == ["a", "mine", "tiled"]).await;
+    }
+
+    /// With periodic refresh off, nothing but the missing catalogs keeps the
+    /// refresh task going.
+    #[tokio::test]
+    async fn catalogs_missing_at_startup_are_asked_for_again_without_a_refresh_interval() {
+        let net = FakeNet::start().await;
+        let yaml = format!("custom_logs: [{{name: mine, url: '{}'}}]", net.url("mine"));
+        let rig = Rig::new(&net, &yaml);
+        rig.boot().await;
+        net.publish("usable", &["a"]);
+
+        tokio::time::pause();
+        rig.refresh_every(None);
+        tokio::task::yield_now().await;
+        tokio::time::advance(CATALOG_RETRY_INITIAL).await;
+        tokio::time::resume();
+        until(|| rig.running() == ["a", "mine"]).await;
     }
 
     /// Zero started logs is what makes the process exit with 1.
