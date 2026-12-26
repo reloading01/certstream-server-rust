@@ -6,10 +6,18 @@
 //! Uses `reqwest` async (already a runtime dep) to avoid pulling in a new
 //! blocking HTTP client.
 
+use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+use axum::extract::{Query, State};
+use axum::routing::get;
+use axum::{Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_certstream-server-rust");
 
@@ -344,5 +352,103 @@ async fn a_stopping_server_sends_every_websocket_client_a_close() {
     }
     assert_eq!(closed, clients.len());
     assert_eq!(server.child.0.wait().unwrap().code(), Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An RFC 6962 log of `size` entries on localhost.
+#[derive(Clone)]
+struct FakeLog {
+    url: String,
+    entry: Value,
+    size: u64,
+}
+
+impl FakeLog {
+    async fn start(size: u64) -> Self {
+        let cert = rcgen::generate_simple_self_signed(vec!["a.example".into()]).unwrap();
+        let der = cert.cert.der();
+        let mut leaf = vec![0, 0];
+        leaf.extend(1_760_000_000_000u64.to_be_bytes());
+        leaf.extend([0, 0]);
+        leaf.extend(&(der.len() as u32).to_be_bytes()[1..]);
+        leaf.extend(der.iter());
+        leaf.extend([0, 0]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let log = Self {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            entry: json!({"leaf_input": STANDARD.encode(leaf), "extra_data": "AAAA"}),
+            size,
+        };
+        let app = Router::new()
+            .route("/ct/v1/get-sth", get(Self::sth))
+            .route("/ct/v1/get-entries", get(Self::entries))
+            .with_state(log.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        log
+    }
+
+    async fn sth(State(log): State<Self>) -> Json<Value> {
+        Json(json!({"tree_size": log.size}))
+    }
+
+    async fn entries(
+        State(log): State<Self>,
+        Query(range): Query<HashMap<String, u64>>,
+    ) -> Json<Value> {
+        let (start, end) = (range["start"], range["end"]);
+        Json(json!({"entries": vec![&log.entry; (end + 1 - start) as usize]}))
+    }
+
+    /// The server binary, reading only this log. The CT log lists are behind a
+    /// proxy that is not there.
+    fn reader(&self, dir: &Path) -> Command {
+        let yaml = format!(
+            "custom_logs: [{{name: fake, url: '{}', batch_size: 10, poll_interval_ms: 100}}]\n\
+             ct_log: {{batch_size: 10, state_file: state.json}}\n",
+            self.url
+        );
+        std::fs::write(dir.join("config.yaml"), yaml).unwrap();
+        let mut command = Command::new(BIN);
+        command
+            .current_dir(dir)
+            .env("CERTSTREAM_CONFIG", dir.join("config.yaml"))
+            .env("HTTPS_PROXY", "http://127.0.0.1:1");
+        command
+    }
+
+    fn backfill(&self, dir: &Path, end: u64) -> Child {
+        self.reader(dir)
+            .args(["--backfill", "--log", &self.url, "--start", "0", "--end"])
+            .arg(end.to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+}
+
+/// The index of each record, given a backfill's whole output.
+fn indexes(stdout: &[u8]) -> Vec<u64> {
+    let text = std::str::from_utf8(stdout).unwrap();
+    let index = |line| {
+        let record: Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}"));
+        record["data"]["entry"]["index"].as_u64().unwrap()
+    };
+    text.lines().map(index).collect()
+}
+
+/// The log lines go to stderr, where they cannot end up between two records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backfill_writes_only_records_to_stdout() {
+    let dir = empty_dir("backfill-stdout");
+    let log = FakeLog::start(30).await;
+    let backfill = log.backfill(&dir, 29);
+    let output = tokio::task::spawn_blocking(|| backfill.wait_with_output().unwrap());
+    let output = output.await.unwrap();
+    assert_eq!(indexes(&output.stdout), Vec::from_iter(0..30));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("backfill starting"), "{stderr}");
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }

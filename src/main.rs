@@ -33,6 +33,7 @@ use tokio_util::task::TaskTracker;
 use tower_http::cors::{Any as CorsAny, CorsLayer};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
 use api::{ApiState, CertificateCache, LogTracker, ServerStats};
 use cli::{CliArgs, DEFAULT_USER_AGENT, VERSION};
@@ -200,7 +201,14 @@ async fn main() {
         return;
     }
 
+    // A backfill's records go to stdout.
+    let log_output = if cli_args.backfill.is_some() {
+        BoxMakeWriter::new(std::io::stderr)
+    } else {
+        BoxMakeWriter::new(std::io::stdout)
+    };
     tracing_subscriber::fmt()
+        .with_writer(log_output)
         .with_env_filter(
             EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new(&config.log_level)),
