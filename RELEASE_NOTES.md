@@ -1,101 +1,129 @@
 # Release Notes
 
-## v1.8.0: failures that used to stay silent are now visible
+## v1.8.0: Bug fixes, lower CPU usage and better monitoring
 
 **Release date:** TBD
 
-**What changed:** several parts of the server could stop working while the logs, metrics and `/health/deep` still looked fine. One certificate with a non-ASCII name silenced every `?domain=` subscriber until restart. A config file the server could not read was replaced by defaults without auth. A log that stopped answering kept reporting lag 0 and healthy. These are fixed, and two new metrics show when each log was last read and how many certificates it delivered.
+This release fixes several issues that could go unnoticed in logs, metrics and `/health/deep`.
 
-**CPU:** about 30% less per certificate. Reading 98,560 entries from a local test log in Docker took 28 to 29 µs of CPU per entry without clients, down from 39 to 41 in 1.7.7, and 87 to 88 µs with 14 clients, down from 126 to 127.
+A certificate with a non-ASCII name could silence all `?domain=` subscribers until restart. An unreadable config file could make the server fall back to defaults without authentication. Unresponsive CT logs could still report zero lag and appear healthy.
 
-**Affected:** every install. A server that untrusted clients can reach should upgrade for the WebSocket memory fix alone: one connection could make it hold 64 MiB.
+These issues are fixed. New metrics also track when each log last responded and how many certificates it processed.
 
-**Upgrade:** recommended. Read the upgrade steps first, the server now refuses to start on settings that 1.7.7 ignored, and the container no longer runs as root.
+**Performance:** Around 30% less CPU per certificate, measured against 98,560 entries from a local CT log in Docker.
 
-### Upgrading from 1.7.7
+| CPU time per entry | v1.7.7 | v1.8.0 |
+| --- | --- | --- |
+| Without clients | 39-41 µs | 28-29 µs |
+| With 14 clients | 126-127 µs | 87-88 µs |
 
-A valid config file and the state file work unchanged. Check these before you switch.
+Upgrading is recommended for all installations, especially publicly accessible servers. A single WebSocket connection could previously consume 64 MiB of server memory.
 
-**Configuration**
+Check the upgrade notes first. Some previously ignored settings now prevent startup, and the Docker image no longer runs as root.
 
-- Run `certstream-server-rust --validate-config` with the new binary and the service's environment. These now stop startup instead of being ignored: a config file that is broken or unreadable, an environment value that does not parse, auth without a usable token, half a TLS pair, an unknown log level (`warning`; the name is `warn`), a `host` that is not an IP address or `localhost`, an invalid `auth.header_name` or `nats.subject_prefix`, and zero or NaN where the server needs a number. Unknown YAML keys, `CERTSTREAM_*` variables and arguments only log a warning.
-- The systemd unit runs as a dynamic user, so `/etc/certstream/config.yaml` has to be readable by others. A deb upgrade leaves `/etc/default/certstream-server-rust` at mode 644; if it holds a token, run `sudo chmod 640` on it.
-- `1`, `yes` and `on` count as true. They were ignored before, so a forgotten `CERTSTREAM_SSE_ENABLED=1` turns SSE on.
-- `CERTSTREAM_HOST=localhost` listens on 127.0.0.1 only. It used to listen on every interface.
-- An empty variable counts as unset, except `CERTSTREAM_CT_LOG_FORCE_HTTP1_OPERATORS` and `CERTSTREAM_CT_LOG_OPERATOR_RATE_LIMITS`, which it empties. To turn the state file off, set `ct_log.state_file: null` in the YAML file.
-- Hot reload keeps environment overrides, can turn auth and rate limits on, and ignores an invalid file. A separate `hot_reload.watch_path` file is applied at startup too, and startup fails if it is missing or invalid.
-- The process exits with 1 when the port is taken or a TLS file is broken. It was 0.
+### Upgrading from v1.7.7
 
-**Docker**
+Valid config and state files work unchanged.
 
-- The container runs as user 65534 in `/app`. A state volume or directory written by an earlier image belongs to root: the server cannot save to it and logs `failed to write temp state file ... Permission denied`, and cannot resume from it if only root may read it. Hand it over once:
+#### Configuration
+
+- Run `certstream-server-rust --validate-config` with the new binary and your service's environment.
+- Startup now fails on invalid or unreadable config files, malformed environment values, auth without a usable token, incomplete TLS pairs, invalid log levels (`warn`, not `warning`), hosts other than IP addresses or `localhost`, invalid `auth.header_name` or `nats.subject_prefix`, and zero or NaN where unsupported. Unknown YAML keys, `CERTSTREAM_*` variables and arguments produce warnings.
+- The systemd unit uses a dynamic user, so `/etc/certstream/config.yaml` must be readable by others. Deb upgrades leave `/etc/default/certstream-server-rust` at mode 644. If it contains a token, run `sudo chmod 640 /etc/default/certstream-server-rust`.
+- `1`, `yes` and `on` are now recognized as true. A previously ignored `CERTSTREAM_SSE_ENABLED=1` will enable SSE.
+- `CERTSTREAM_HOST=localhost` now binds to `127.0.0.1` instead of all interfaces.
+- Empty environment variables are treated as unset, except `CERTSTREAM_CT_LOG_FORCE_HTTP1_OPERATORS` and `CERTSTREAM_CT_LOG_OPERATOR_RATE_LIMITS`, which are cleared. To disable the state file, set `ct_log.state_file: null` in YAML.
+- Hot reload preserves environment overrides, can enable auth and rate limits, and ignores invalid configs. A separate `hot_reload.watch_path` is also loaded at startup and must exist and be valid.
+- Port conflicts and broken TLS files now return exit code 1 instead of 0.
+
+#### Docker
+
+The container now runs as UID 65534 in `/app`. Existing root-owned state volumes may prevent the server from saving or restoring its state. Fix ownership once:
 
 ```bash
 docker run --rm --user 0 -v <volume>:/data ghcr.io/reloading01/certstream-server-rust:1.8.0 chown -R 65534:65534 /data
 ```
 
-- That user must also be able to read a mounted TLS key. Relative paths, such as `state_file: data/state.json`, now start at `/app` instead of `/`; write them out in full. `--user 0 -w /` restores the old behaviour.
-- Configs mounted at `/app/config.yaml`, `/config.yaml` and `/etc/certstream/config.yaml` are all read. The first one was ignored before.
-- docker-compose.yml no longer overrides `config.yaml`, so SSE is off unless you enable it, and `HOST` is not used. A port set in the YAML file has to be given as `PORT` too, and `state_file` in it has no effect because compose sets its own. Grafana and Prometheus listen on 127.0.0.1; if `.env` has an address in `PROMETHEUS_PORT` or `GRAFANA_PORT`, keep only the port.
-- Compose keeps state on a named volume. The old one kept it inside the container, so move it before the first start of the new version, or the logs start near their heads:
+- Mounted TLS keys must be readable by UID 65534.
+- Relative paths now resolve from `/app` instead of `/`. Use absolute paths. `--user 0 -w /` restores the old behavior.
+- Config files at `/app/config.yaml`, `/config.yaml` and `/etc/certstream/config.yaml` are all recognized.
+- Compose no longer overrides `config.yaml`. SSE is off unless enabled, and `HOST` is no longer used. Custom YAML ports must also be set through `PORT`. Compose manages its own `state_file`.
+- Grafana and Prometheus bind to `127.0.0.1`. Keep only the port number in `PROMETHEUS_PORT` and `GRAFANA_PORT`.
+
+Compose now stores state in a named volume. Migrate the existing state before starting the new version to avoid restarting near the log heads:
 
 ```bash
 docker compose cp certstream-server-rust:/certstream_state.json state.json
-```
-
-```bash
 docker compose up --build --no-start && docker compose cp state.json certstream-server-rust:/var/lib/certstream/ && docker compose up -d
 ```
 
-**Clients**
+#### Clients
 
-- A message over 31 KB that hardly compresses, such as a certificate with a hundred random names, could lose its last bytes and break the stream of every compressing client of that format at once. They were cut off with close code 1002, `decompression failed`. This was possible since v1.7.0.
-- A WebSocket client that misses 1000 messages within a minute gets close code 1008, `too many messages missed`; the connection used to end without one. This now covers compressed connections. A stopping server sends 1001. A client message over 64 KiB closes the connection with 1009.
-- One public address can open 32 different filters. More get a 400, as does a filter term longer than a domain name can be (253 characters). Per-IP limits count an IPv6 /64 as one client. With `trusted_proxies` set, the account limit headers are accepted only from those proxies.
-- A filter also matches names outside ASCII, in either spelling, and `*.example.com` counts as `example.com`.
-- A connection that sends no request for 30 seconds, stays idle for 180 or takes nothing of a response for 60 is closed. Streams stay open however quiet they are. On Linux, connections are capped at 7/8 of the open file limit, and an HTTP/2 connection carries at most 32 requests at once.
-- `/latest.json`, `/full-stream/` and `/domains-only/` answer as on the original server.
-- `signature_algorithm` names the real hash of RSA-PSS certificates, which were all shown as SHA-256.
+- Fixed a compression bug present since v1.7.0. Poorly compressible messages over 31 KB could be truncated, disconnecting all compressed clients of the affected format with code 1002 (`decompression failed`).
+- Clients missing 1,000 messages within a minute now receive close code 1008 (`too many messages missed`), including compressed connections. Server shutdown sends 1001, and incoming messages over 64 KiB trigger 1009.
+- Each public IP can open up to 32 distinct filters. Exceeding this limit or using a filter term longer than 253 characters returns HTTP 400.
+- Per-IP limits group IPv6 addresses by /64. With `trusted_proxies` configured, account limit headers are accepted only from those proxies.
+- Domain filters match both Unicode and ASCII representations of internationalized names. `*.example.com` also matches `example.com`.
+- Connections close after 30 seconds without a request, 180 seconds of inactivity or 60 seconds without reading a response. Quiet streams remain open.
+- On Linux, connections are capped at 7/8 of the open file limit. HTTP/2 connections support up to 32 concurrent requests.
+- `/latest.json`, `/full-stream/` and `/domains-only/` now behave like the original server.
+- `signature_algorithm` reports the actual RSA-PSS hash instead of always reporting SHA-256.
 
-**Watching the logs**
+#### CT logs
 
-- A `custom_logs` entry for a log that the catalog lists too is read instead of the catalog's. It used to stop the start, or be read twice when it had no `expected_log_id`.
-- `poll_interval_ms` below 100 is raised to 100.
-- `checkpoint_signature_mode: enforce` also rejects a checkpoint without any signature. Removing the signature used to get past it.
+- Custom logs take precedence over matching catalog entries, preventing duplicate ingestion and startup failures.
+- `poll_interval_ms` has a minimum of 100 ms.
+- `checkpoint_signature_mode: enforce` now rejects unsigned checkpoints.
 
-**Backfill**
+#### Backfill
 
-- `--backfill` retries failed requests and exits with 1 if any part of the range is missing, listing it as `missing entries: 100-199`. It used to skip a failed window and exit with 0. Its log goes to stderr, so stdout holds only records.
+`--backfill` retries failed requests and exits with code 1 if entries are missing, reporting ranges such as `missing entries: 100-199`.
 
-**Monitoring**
+Previously, failed windows could be skipped with exit code 0. Logs now go to stderr, leaving only records on stdout.
 
-- `/health/deep` can answer `degraded`, and 503 when more than half of the logs fail, which also fails the Docker health check. A log that was never read, or not for 15 minutes, counts as unhealthy. Use `/health` for liveness probes.
-- Logs that did not answer at startup were left out before. They are now watched and listed, so new unhealthy entries in `/api/logs` may be old problems.
-- `certstream_ws_connections_domains` no longer includes version 2 clients. When a log is no longer watched, its lag gauge drops to 0 instead of freezing at the last value.
-- The server warns at startup if `ct_log.user_agent` is not set. Some logs limit requests by User-Agent and every default install shares one; GoDaddy answered 429 to 23 of 25 requests with the default name. Set a name and contact of your own.
+#### Monitoring
 
-**NATS**
+- `/health/deep` can report `degraded` and returns HTTP 503 when more than half of the logs fail. This also affects Docker health checks. Logs that have never responded or have not responded for 15 minutes count as unhealthy. Use `/health` for liveness probes.
+- Logs that fail at startup are now monitored. New unhealthy entries in `/api/logs` may reflect existing problems.
+- `certstream_ws_connections_domains` no longer counts v2 clients.
+- Lag gauges reset to zero when a log is no longer watched.
+- Startup warns when `ct_log.user_agent` is unset. Some CT logs rate-limit by User-Agent. GoDaddy returned HTTP 429 for 23 of 25 requests using the default value. Set your own name and contact information.
 
-- `subject_prefix` is now used; records went to `certstream.>` whatever it said. An existing stream that captures only `certstream.>` keeps receiving them there, with a warning that says how to move. The server does not start when the stream captures neither. That includes setups that route the subjects with server-side `mappings`.
-- A full stream no longer stops ingest under `on_full: block`. Records that do not fit are lost from JetStream, reported in an error line and counted in `certstream_nats_dropped_total`. `block` still waits for a broker that does not answer.
-- The connection supports no user, password or token. Keep the broker on a private network.
-- With the default `limits` retention the stream fills even when consumers keep up, because acknowledging a record frees no space. `nats.retention: interest` avoids that.
+#### NATS
 
-### New settings and metrics
+- `subject_prefix` is now respected. Existing streams that only capture `certstream.>` retain the old behavior with a migration warning. Startup fails if the stream captures neither prefix, including setups relying on server-side subject mappings.
+- A full JetStream stream no longer blocks ingestion under `on_full: block`. Dropped records are logged and counted in `certstream_nats_dropped_total`. An unresponsive broker still causes `block` to wait.
+- Username, password and token authentication are not supported. Keep the broker on a private network.
+- With the default `limits` retention policy, acknowledged records still occupy space. Use `nats.retention: interest` to remove records once all consumers acknowledge them.
 
-| Name | Default | |
+### New settings
+
+| Setting | Default | Description |
 | --- | --- | --- |
-| `nats.retention` (`CERTSTREAM_NATS_RETENTION`) | `limits` | `interest` deletes a record once every consumer has acknowledged it. Without a consumer nothing is kept. Used when the server creates the stream |
-| `resume_seconds` (`CERTSTREAM_RESUME_SECONDS`) | `0` (off) | A client that reconnects to `/?since=<seen>` receives what it missed, up to 64 MiB. If something is missing it gets a `gap` message |
-| `certstream_ct_log_last_success_timestamp_seconds` | | Unix time of the last answer, per log. 0 if there was none |
-| `certstream_certificates_processed_total` | | New certificates per log, counted without subscribers too |
-| `certstream_ws_connections_v2` | | Clients on the version 2 stream |
-| `certstream_ws_resume_buffer_bytes` | | Memory held for `/?since=` |
-| `certstream_sockets_rejected` | | Connections closed at the open file cap |
-| `certstream_malformed_san_total` | | Certificates whose names could not be read |
-| `certstream_issuer_fetch_failures` | | Chain certificates a static CT log did not deliver |
+| `nats.retention` (`CERTSTREAM_NATS_RETENTION`) | `limits` | `interest` removes records after all consumers acknowledge them. Nothing is retained without consumers. Applies when creating a stream. |
+| `resume_seconds` (`CERTSTREAM_RESUME_SECONDS`) | `0` (off) | Clients reconnecting to `/?since=<seen>` can recover missed messages from a buffer of up to 64 MiB. Missing messages are reported through a gap message. |
 
-Alert on a log that stopped answering with `time() - certstream_ct_log_last_success_timestamp_seconds > 900` for 15 minutes. The Grafana dashboard uses the new metrics.
+### New metrics
+
+| Metric | Description |
+| --- | --- |
+| `certstream_ct_log_last_success_timestamp_seconds` | Last successful response per log, as Unix time. 0 if none. |
+| `certstream_certificates_processed_total` | Certificates processed per log, even without subscribers. |
+| `certstream_ws_connections_v2` | Active v2 clients. |
+| `certstream_ws_resume_buffer_bytes` | Resume buffer memory usage. |
+| `certstream_sockets_rejected` | Connections rejected at the open file limit. |
+| `certstream_malformed_san_total` | Certificates with unreadable names. |
+| `certstream_issuer_fetch_failures` | Chain certificates a static CT log failed to deliver. |
+
+To detect unresponsive logs, alert on this expression for 15 minutes:
+
+```promql
+time() - certstream_ct_log_last_success_timestamp_seconds > 900
+```
+
+The Grafana dashboard uses the new metrics.
+
+### Docker image
 
 ```bash
 docker pull ghcr.io/reloading01/certstream-server-rust:1.8.0
