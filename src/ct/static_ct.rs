@@ -1131,14 +1131,7 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
         );
     }
 
-    // Tracks the highest tree_size we've observed for rollback detection.
-    // A static-CT log's tree_size must be monotonically non-decreasing; if the
-    // server returns a smaller value we assume an operator bug or transient
-    // serving inconsistency, log it, and refuse to advance.
-    //
-    // Seed from persisted state on resume so the rollback guard survives
-    // restarts — otherwise the first poll after a restart would silently
-    // accept any tree_size, including one smaller than what we had before.
+    // Highest tree_size seen, across restarts, to count heads that go back.
     let mut high_water_tree_size: u64 = state_manager.get_tree_size(&base_url).unwrap_or(0);
 
     let mut current_index = if let Some(saved_index) = state_manager.get_index(&base_url) {
@@ -1286,10 +1279,7 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
         }
         probed = was_unhealthy;
 
-        // Named `raw` because the monotonicity guard below wants the head as
-        // reported; on the get-sth path it is already floored to a full tile,
-        // which is monotonic all the same.
-        let raw_tree_size = if tree_size_source == TreeSizeSource::GetSth {
+        let tree_size = if tree_size_source == TreeSizeSource::GetSth {
             match fetch_sth_tree_size(&client, &sth_url, timeout, &log.description).await {
                 Ok(size) => full_tile_floor(size),
                 Err(SthError::RateLimited(retry_after_ms)) => {
@@ -1442,16 +1432,15 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
             }
         };
 
-        // Tree-size monotonicity check: a static-CT log's tree_size never
-        // shrinks. A regression indicates an operator bug, an incomplete
-        // checkpoint replica, or a partial deployment — back off and retry
-        // rather than reading stale tiles.
-        if raw_tree_size < high_water_tree_size {
+        // A smaller head is an older one from another replica, or follows a head
+        // that was wrong. Entries below it are published either way, so read up
+        // to it; `merkle_verification` is what tells a rewritten tree apart.
+        if tree_size < high_water_tree_size {
             debug!(
                 log = %log.description,
-                got = raw_tree_size,
+                got = tree_size,
                 high_water = high_water_tree_size,
-                "tree_size went backwards; refusing to advance"
+                "tree_size went backwards; reading up to the older head"
             );
             metrics::counter!(
                 "certstream_static_ct_tree_size_rollbacks",
@@ -1459,25 +1448,19 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                 "source_id" => source_id.clone()
             )
             .increment(1);
-            // A signed checkpoint that regresses is an integrity signal and
-            // earns a health penalty. `get-sth` is a different animal: it is
-            // served by a load-balanced fleet whose replicas disagree by a few
-            // entries at the head, so a lower head there is routine. Observed
-            // on TrustAsia's log2026b within a minute of starting, where the
-            // penalty pushed the watcher into backoff and it never advanced.
-            // Hold position and re-poll instead; the guard still does its real
-            // job of never reading tiles the log has not published.
-            if tree_size_source == TreeSizeSource::GetSth {
-                sleep(poll_interval).await;
-                continue;
-            }
-            health.record_failure(config.unhealthy_threshold);
-            sleep(health.get_backoff()).await;
-            continue;
         }
-        high_water_tree_size = raw_tree_size;
-        let tree_size = raw_tree_size;
+        high_water_tree_size = high_water_tree_size.max(tree_size);
         let head_polled = std::time::Instant::now();
+
+        if tree_size < current_index
+            && nats.is_none()
+            && state_manager.get_index(&base_url).is_none()
+        {
+            // Nothing was read yet, so the start came from a head that was wrong.
+            current_index = tail_start(tree_size, config.start_overlap_leaves);
+            next_unqueued = current_index;
+            queued.clear();
+        }
 
         let read_to = partial_tile_read_to(
             tree_size,
@@ -1485,6 +1468,14 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
             &mut partial_tile_since,
             std::time::Instant::now(),
         );
+
+        // Tiles queued under a larger head may not exist.
+        while let Some(last) = queued.back()
+            && last.tile_index * 256 + last.entries_in_tile > read_to
+        {
+            next_unqueued = last.tile_index * 256;
+            queued.pop_back();
+        }
 
         if current_index >= read_to {
             if tree_size >= current_index {

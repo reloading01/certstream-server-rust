@@ -565,6 +565,14 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
         high_water_tree_size = high_water_tree_size.max(tree_size);
         let head_polled = Instant::now();
 
+        if tree_size < current_index
+            && nats.is_none()
+            && state_manager.get_index(&base_url).is_none()
+        {
+            // Nothing was read yet, so the start came from a head that was wrong.
+            current_index = tree_size.saturating_sub(FRESH_START_OVERLAP);
+        }
+
         if current_index >= tree_size {
             // Caught up — idle point. If the last catch-up left a burst-sized
             // parse buffer behind, hand it back to the allocator now: within

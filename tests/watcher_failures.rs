@@ -487,6 +487,58 @@ async fn a_deleted_partial_tile_is_looked_up_under_a_new_head() {
     watch.reaches(512, 10).await;
 }
 
+/// Serves `size` entries to either kind of watcher, and one head of a billion
+/// entries within the first second.
+async fn log_with_one_wrong_head(kind: Kind, size: fn(f64) -> u64) -> FakeLog {
+    FakeLog::start(|host| {
+        move |at, path: &str| {
+            if path == kind.head_path() {
+                return kind.head(&host, if at < 1.0 { 1_000_000_000 } else { size(at) });
+            }
+            match path.strip_prefix("/tile/data/") {
+                Some(tile) => match tile.parse::<u64>() {
+                    Ok(tile) if (tile + 1) * 256 <= size(at) => Reply::ok(data_tile(256, 4)),
+                    _ => Reply::status(404),
+                },
+                None if range(path).0 < size(at) => entries(path, "AAAA").1,
+                None => Reply::status(400),
+            }
+        }
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_wrong_head_does_not_stop_a_log() {
+    for kind in [Kind::Rfc6962, Kind::StaticCt] {
+        let log = log_with_one_wrong_head(kind, |at| if at < 90.0 { 1024 } else { 1536 }).await;
+        let watch = Watch::start(kind, &log, Some(512), CtLogConfig::default());
+        watch.reaches(1536, 600).await;
+        assert_eq!(watch.index(), 1536, "{kind:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_taken_from_a_wrong_head_is_corrected() {
+    for kind in [Kind::Rfc6962, Kind::StaticCt] {
+        let log = log_with_one_wrong_head(kind, |_| 1024).await;
+        let watch = Watch::start(kind, &log, None, CtLogConfig::default());
+        watch.reaches(1024, 600).await;
+        assert_eq!(watch.index(), 1024, "{kind:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_log_that_shrank_below_the_position_is_not_a_success() {
+    for kind in [Kind::Rfc6962, Kind::StaticCt] {
+        let log = FakeLog::start(|host| move |_, _: &str| kind.head(&host, 1024)).await;
+        let watch = Watch::start(kind, &log, Some(100_000), CtLogConfig::default());
+        secs(60).await;
+        assert_eq!(watch.status().last_success, None, "{kind:?}");
+        assert_eq!(watch.index(), 100_000, "{kind:?}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_tile_that_never_decodes_turns_the_log_unhealthy() {
     let log = FakeLog::start(|host| {
