@@ -550,6 +550,31 @@ async fn an_oversized_client_message_closes_the_connection() {
     assert_eq!(h.await_no_connections().await, 0);
 }
 
+/// The close frame must arrive although the rest of the message is still on
+/// its way when the server gives up on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_reason_reaches_a_client_that_is_still_sending() {
+    let h = Harness::start().await;
+    for attempt in 0..20 {
+        let mut sock = connect(h.addr, &ws_request(h.addr));
+        assert!(read_response_head(&mut sock).starts_with("HTTP/1.1 101"));
+        let received = tokio::task::spawn_blocking(move || {
+            let _ = sock.write_all(&client_frame(0x81, 4_000_000));
+            read_until_end(&mut sock, Duration::from_secs(3)).0
+        })
+        .await
+        .unwrap();
+        let too_big = 1009u16.to_be_bytes();
+        assert!(
+            received
+                .windows(4)
+                .any(|w| w[0] == 0x88 && w[2..] == too_big),
+            "attempt {attempt}: {received:?}"
+        );
+    }
+    assert_eq!(h.await_no_connections().await, 0);
+}
+
 /// One frame can carry the whole attack, and its header alone gives it away.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_oversized_client_frame_is_refused_from_its_header() {
@@ -614,6 +639,11 @@ async fn a_compressed_client_message_is_ignored() {
     }
     let mut frames = client_frame(0x41, 60_000);
     frames.extend([0x80, 0x81, 0, 0, 0, 0, 0xff]);
+    // The same with a two-byte length, and a ping that is only found if that
+    // length was read right.
+    frames.extend([0xC1, 0xFE, 0x01, 0x02, 0, 0, 0, 0]);
+    frames.extend([0; 0x0102]);
+    frames.extend([0x89, 0x81, 0, 0, 0, 0, b'q']);
     frames.extend([0x88, 0x82, 0, 0, 0, 0, 0x03, 0xE8]);
     sock.write_all(&frames).unwrap();
 
@@ -625,6 +655,10 @@ async fn a_compressed_client_message_is_ignored() {
     assert!(
         received.windows(3).any(|w| w == [0x8A, 0x01, b'p']),
         "no pong in {received:?}"
+    );
+    assert!(
+        received.windows(3).any(|w| w == [0x8A, 0x01, b'q']),
+        "no second pong in {received:?}"
     );
     assert!(
         received.ends_with(&[0x88, 0x02, 0x03, 0xE8]),

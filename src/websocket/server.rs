@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::broadcast;
 use tokio::time::{interval, timeout};
 use tokio_tungstenite::WebSocketStream;
@@ -909,7 +909,19 @@ async fn handle_socket(
         if send_with_deadline(&mut sender, frame, WRITE_TIMEOUT).await {
             // Closing with unread input resets the connection, and the client
             // then loses what it had not read yet, this frame included.
-            let answered = async { while let Some(Ok(_)) = receiver.next().await {} };
+            let answered = async {
+                while let Some(Ok(message)) = receiver.next().await {
+                    if matches!(message, Message::Close(_)) {
+                        return;
+                    }
+                }
+                // After an error the rest can only be read as plain bytes.
+                if let Ok(socket) = sender.reunite(receiver) {
+                    let mut io = socket.into_inner().io;
+                    let _ = io.shutdown().await;
+                    let _ = tokio::io::copy(&mut io, &mut tokio::io::sink()).await;
+                }
+            };
             let _ = timeout(CLOSE_WAIT, answered).await;
         }
     }
