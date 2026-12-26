@@ -1608,6 +1608,8 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
             // partial tile, but this fetch holds only `entries_in_tile`.
             let tile_end = tile_index * 256 + entries_in_tile;
 
+            let gone = matches!(&outcome, super::FetchOutcome::Http(status, _)
+                if matches!(status.as_u16(), 404 | 410));
             let fetched = match outcome {
                 super::FetchOutcome::Body(b) => Ok(b),
                 super::FetchOutcome::Http(status, _)
@@ -1663,9 +1665,12 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                         sleep(health.get_backoff()).await;
                     }
                     depth_successes = 0;
-                    if entries_in_tile < 256 {
+                    if gone && entries_in_tile < 256 {
                         // A log may delete a partial tile once the full one is
-                        // published; rebuild the queue from the current head.
+                        // published; only a new head tells which width exists.
+                        break 'tile_loop;
+                    }
+                    if entries_in_tile < 256 {
                         queued.clear();
                         next_unqueued = current_index;
                     } else {

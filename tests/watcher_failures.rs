@@ -469,6 +469,24 @@ async fn full_verification_still_reads_a_log_without_checkpoints() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_deleted_partial_tile_is_looked_up_under_a_new_head() {
+    let log = FakeLog::start(|host| {
+        move |at, path: &str| match path {
+            "/checkpoint" => Kind::StaticCt.head(&host, if at < 1.0 { 356 } else { 512 }),
+            "/tile/data/001" => Reply::ok(data_tile(256, 4)),
+            _ => Reply::status(404),
+        }
+    })
+    .await;
+    let config = CtLogConfig {
+        partial_tile_wait_secs: 0,
+        ..CtLogConfig::default()
+    };
+    let watch = Watch::start(Kind::StaticCt, &log, Some(256), config);
+    watch.reaches(512, 10).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_tile_that_never_decodes_turns_the_log_unhealthy() {
     let log = FakeLog::start(|host| {
         move |_, path: &str| match path {
