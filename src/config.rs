@@ -1283,6 +1283,12 @@ impl Config {
             .filter(|level| !level.trim().is_empty())
             .unwrap_or_else(|| "info".to_string());
         env.set(&mut log_level, "CERTSTREAM_LOG_LEVEL");
+        // The filter reads a space as part of the level's name.
+        let log_level = log_level
+            .split(',')
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(",");
 
         let mut buffer_size = yaml_config.buffer_size.unwrap_or(1000);
         env.set(&mut buffer_size, "CERTSTREAM_BUFFER_SIZE");
@@ -1543,6 +1549,10 @@ impl Config {
             (
                 "nats.queue_depth",
                 self.nats.enabled && self.nats.queue_depth == 0,
+            ),
+            (
+                "nats.publish_timeout_secs",
+                self.nats.enabled && self.nats.publish_timeout_secs == 0,
             ),
         ] {
             if is_zero {
@@ -2181,6 +2191,10 @@ port: 9090
             ),
             ("nats: {enabled: true, queue_depth: 0}", "nats.queue_depth"),
             (
+                "nats: {enabled: true, publish_timeout_secs: 0}",
+                "nats.publish_timeout_secs",
+            ),
+            (
                 "rate_limit: {enabled: true, refill_rate: .nan}",
                 "rate_limit.refill_rate",
             ),
@@ -2250,6 +2264,8 @@ port: 9090
             assert!(config.validate().is_ok(), "{good}");
         }
         assert_eq!(Config::from_yaml("log_level: ''").log_level, "info");
+        let spaced = Config::from_yaml("log_level: 'info , hyper=warn '");
+        assert_eq!(spaced.log_level, "info,hyper=warn");
     }
 
     /// Copying the example must not change what the server does.
