@@ -672,9 +672,19 @@ pub fn fingerprint_hex(fp: &[u8; 32]) -> String {
 
 /// Failure modes of a `get-sth` head probe, split so the caller can back off
 /// on a 429 for as long as the operator asked rather than on its own schedule.
-enum SthError {
+pub(super) enum SthError {
     RateLimited(u64),
     Other(String),
+}
+
+impl SthError {
+    /// Wait before asking again: `delay`, or longer if the log asked for that.
+    pub(super) fn retry_in(&self, delay: Duration) -> Duration {
+        match self {
+            Self::RateLimited(ms) => delay.max(Duration::from_millis(*ms)),
+            Self::Other(_) => delay,
+        }
+    }
 }
 
 impl std::fmt::Display for SthError {
@@ -688,14 +698,14 @@ impl std::fmt::Display for SthError {
 
 /// Read the tree head from RFC 6962 `get-sth` instead of `/checkpoint`.
 ///
-/// Used only by `TreeSizeSource::GetSth` logs, which serve tile data but
-/// answer `/checkpoint` with a 404. Unlike the checkpoint path there is
-/// nothing to verify here: `get-sth` carries the log's own signature over the
-/// tree head, but we hold no key for these logs and the tiles cannot be
-/// checked against it anyway (their `TimestampedEntry` includes the static-CT
+/// Used by RFC 6962 logs, and by `TreeSizeSource::GetSth` logs, which serve
+/// tile data but answer `/checkpoint` with a 404. Unlike the checkpoint path
+/// there is nothing to verify here: `get-sth` carries the log's own signature
+/// over the tree head, but we hold no key for these logs and the tiles cannot
+/// be checked against it anyway (their `TimestampedEntry` includes the static-CT
 /// `leaf_index` extension, so re-encoding a tile leaf does not reproduce the
 /// RFC 6962 Merkle leaf hash).
-async fn fetch_sth_tree_size(
+pub(super) async fn fetch_sth_tree_size(
     client: &Client,
     sth_url: &str,
     timeout: Duration,
@@ -1140,18 +1150,19 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
         // process. Mirror the retry semantics that watcher.rs uses for get-sth.
         let mut attempt: u32 = 0;
         let max_attempts = config.retry_max_attempts.max(1);
-        let mut delay_ms = config.retry_initial_delay_ms;
-        let max_delay_ms = config.retry_max_delay_ms;
-        let initial = loop {
+        let mut delay = Duration::from_millis(config.retry_initial_delay_ms);
+        let max_delay = Duration::from_millis(config.retry_max_delay_ms);
+        let tree_size = loop {
             attempt += 1;
-            let outcome: Result<u64, String> = if tree_size_source == TreeSizeSource::GetSth {
-                fetch_sth_tree_size(&client, &sth_url, timeout, &log.description)
-                    .await
-                    .map_err(|e| e.to_string())
+            let outcome = if tree_size_source == TreeSizeSource::GetSth {
+                fetch_sth_tree_size(&client, &sth_url, timeout, &log.description).await
             } else {
-                match client.get(&checkpoint_url).timeout(timeout).send().await {
-                    Ok(resp) if !resp.status().is_success() => Err(format!("HTTP {}", resp.status())),
-                    Ok(resp) => match resp.text().await {
+                match fetch_checkpoint(&client, &checkpoint_url, timeout, &log.description).await {
+                    Ok(resp) if !resp.status.is_success() => Err(match resp.retry_after_ms {
+                        Some(ms) => SthError::RateLimited(ms),
+                        None => SthError::Other(format!("HTTP {}", resp.status)),
+                    }),
+                    Ok(resp) => match resp.body {
                         Ok(text) => match parse_checkpoint(&text, &expected_origin) {
                             Some(cp) => {
                                 let sig = accept_checkpoint_signature(
@@ -1167,18 +1178,18 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                                 if sig.accepted {
                                     Ok(cp.tree_size)
                                 } else {
-                                    Err("checkpoint signature rejected".to_string())
+                                    Err(SthError::Other("checkpoint signature rejected".into()))
                                 }
                             }
-                            None => Err("malformed checkpoint".to_string()),
+                            None => Err(SthError::Other("malformed checkpoint".into())),
                         },
-                        Err(e) => Err(format!("read body: {e}")),
+                        Err(e) => Err(SthError::Other(format!("read body: {e}"))),
                     },
-                    Err(e) => Err(format!("send: {e}")),
+                    Err(e) => Err(SthError::Other(format!("send: {e}"))),
                 }
             };
             match outcome {
-                Ok(size) => break Some(size),
+                Ok(size) => break size,
                 Err(reason) => {
                     if attempt >= max_attempts {
                         error!(
@@ -1189,7 +1200,10 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                         );
                         counter_checkpoint_errors.increment(1);
                         metrics::counter!("certstream_worker_init_failures").increment(1);
-                        break None;
+                        health.record_failure(1);
+                        tracker.attach_health(&base_url, health, poll_interval);
+                        sleep(reason.retry_in(Duration::ZERO)).await;
+                        return;
                     }
                     debug!(
                         log = %log.description,
@@ -1198,15 +1212,10 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                         error = %reason,
                         "initial checkpoint fetch failed, retrying"
                     );
-                    sleep(Duration::from_millis(delay_ms)).await;
-                    delay_ms = (delay_ms * 2).min(max_delay_ms);
+                    sleep(reason.retry_in(delay)).await;
+                    delay = (delay * 2).min(max_delay);
                 }
             }
-        };
-        let Some(tree_size) = initial else {
-            health.record_failure(1);
-            tracker.attach_health(&base_url, health, poll_interval);
-            return;
         };
         let tree_size = if tree_size_source == TreeSizeSource::GetSth {
             full_tile_floor(tree_size)

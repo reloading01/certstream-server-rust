@@ -47,6 +47,11 @@ impl Reply {
             ..Self::ok("")
         }
     }
+
+    fn header(mut self, name: &'static str, value: &str) -> Self {
+        self.headers.push((name, value.into()));
+        self
+    }
 }
 
 /// Answers a request, given the seconds since the log started and its path.
@@ -135,7 +140,25 @@ fn checkpoint(host: &str, tree_size: u64) -> String {
     )
 }
 
+/// First and last index a get-entries path asks for.
+fn range(path: &str) -> (u64, u64) {
+    let query = path.split_once("start=").unwrap().1;
+    let (start, end) = query.split_once("&end=").unwrap();
+    (start.parse().unwrap(), end.parse().unwrap())
+}
+
+/// Every entry a get-entries path asks for, and how many they are.
+fn entries(path: &str, leaf_input: &str) -> (u64, Reply) {
+    let (start, end) = range(path);
+    let count = end - start + 1;
+    let entry = format!("{{\"leaf_input\":\"{leaf_input}\",\"extra_data\":\"\"}}");
+    let list = vec![entry; count as usize].join(",");
+    (count, Reply::ok(format!("{{\"entries\":[{list}]}}")))
+}
+
 struct Watch {
+    url: String,
+    state: Arc<StateManager>,
     tracker: Arc<LogTracker>,
 }
 
@@ -197,11 +220,33 @@ impl Watch {
                 tokio::spawn(run_static_ct_watcher(log.into(), ctx));
             }
         }
-        Self { tracker }
+        Self {
+            url,
+            state,
+            tracker,
+        }
     }
 
     fn status(&self) -> LogStatus {
         self.tracker.get_all().remove(0)
+    }
+
+    fn index(&self) -> u64 {
+        self.state.get_index(&self.url).unwrap_or(0)
+    }
+
+    /// Seconds until the watcher has read up to `index`, `limit` at most.
+    async fn reaches(&self, index: u64, limit: u64) -> f64 {
+        let started = Instant::now();
+        while self.index() < index {
+            assert!(
+                started.elapsed() < Duration::from_secs(limit),
+                "stuck at {} of {index}",
+                self.index()
+            );
+            tick().await;
+        }
+        started.elapsed().as_secs_f64()
     }
 }
 
@@ -280,4 +325,38 @@ async fn failures_spread_over_an_idle_log_do_not_add_up() {
         assert!(pause < 20.0, "{kind:?} not asked for {pause:.0} s");
         assert_eq!(watch.status().status, "healthy", "{kind:?}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_after_is_kept_while_looking_for_the_start() {
+    for kind in [Kind::Rfc6962, Kind::StaticCt] {
+        let log = FakeLog::start(|host| {
+            move |at, _: &str| match at {
+                ..119.0 => Reply::status(429).header("retry-after", "120"),
+                _ => kind.head(&host, 0),
+            }
+        })
+        .await;
+        let _watch = Watch::start(kind, &log, None, CtLogConfig::default());
+        secs(130).await;
+        let asked = log.times("");
+        assert!(asked[1] >= 119.0, "{kind:?}: {asked:.0?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_error_page_that_parses_is_not_a_head() {
+    let log = FakeLog::start(|host| {
+        move |at, path: &str| match path {
+            _ if at < 1.0 => Reply {
+                status: 503,
+                ..Kind::Rfc6962.head(&host, 1_000_000)
+            },
+            "/ct/v1/get-sth" => Kind::Rfc6962.head(&host, 500),
+            _ => entries(path, "AAAA").1,
+        }
+    })
+    .await;
+    let watch = Watch::start(Kind::Rfc6962, &log, None, CtLogConfig::default());
+    watch.reaches(500, 10).await;
 }

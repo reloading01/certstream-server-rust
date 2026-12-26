@@ -6,6 +6,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tracing::{debug, error, info};
 
+use super::static_ct::fetch_sth_tree_size;
 use super::{
     CtLog, ParseOptions, WatcherContext, broadcast_cert, build_cached_cert,
     parse_leaf_input_with_options,
@@ -457,19 +458,11 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
             .with_max_delay(Duration::from_millis(config.retry_max_delay_ms))
             .with_max_times(config.retry_max_attempts as usize);
 
-        match (|| async {
-            let response: SthResponse = client
-                .get(&sth_url)
-                .timeout(timeout)
-                .send()
-                .await?
-                .json()
-                .await?;
-            Ok::<_, reqwest::Error>(response.tree_size)
-        })
-        .retry(backoff)
-        .sleep(tokio::time::sleep)
-        .await
+        match (|| fetch_sth_tree_size(&client, &sth_url, timeout, &log.description))
+            .retry(backoff)
+            .sleep(tokio::time::sleep)
+            .adjust(|e, delay| delay.map(|d| e.retry_in(d)))
+            .await
         {
             Ok(size) => {
                 let start = size.saturating_sub(FRESH_START_OVERLAP);
@@ -482,6 +475,7 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                 metrics::counter!("certstream_worker_init_failures").increment(1);
                 health.record_failure(1);
                 tracker.attach_health(&base_url, health, poll_interval);
+                sleep(e.retry_in(Duration::ZERO)).await;
                 return;
             }
         }
