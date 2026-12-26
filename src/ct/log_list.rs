@@ -571,8 +571,8 @@ pub async fn fetch_log_list(
     });
     let results = join_all(fetches).await;
 
-    // Merge by log_id. Value: (CtLog, runtime_authoritative). Authority is OR'd
-    // across sources; the first-seen CtLog data wins (identity is stable by id).
+    // Merge by log_id. Value: (CtLog, runtime_authoritative). A log's data comes
+    // from the first authoritative source that lists it.
     let mut merged: HashMap<String, (CtLog, bool)> = HashMap::new();
     let mut complete = true;
     for (cat, res) in results {
@@ -601,10 +601,10 @@ pub async fn fetch_log_list(
                 .increment(1);
                 continue;
             };
-            merged
-                .entry(id)
-                .and_modify(|(_, auth)| *auth |= authoritative)
-                .or_insert((log, authoritative));
+            let authorised = merged.get(&id).is_some_and(|(_, auth)| *auth);
+            if !authorised {
+                merged.insert(id, (log, authoritative));
+            }
         }
         info!(
             catalog_source = cat.name(),

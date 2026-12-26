@@ -2435,4 +2435,35 @@ mod tests {
         assert_eq!(rig.boot().await, (2, 0));
         assert_eq!(rig.running(), ["down", "up"]);
     }
+
+    async fn resolved_url(rig: &Rig, id: &str) -> Option<String> {
+        let resolved = resolve_logs(&rig.config, &rig.ctx, &rig.catalogs()).await;
+        let logs = resolved.unwrap().logs;
+        logs.into_iter()
+            .find(|l| l.log_id.as_deref() == Some(id))
+            .map(|l| l.url)
+    }
+
+    /// A list whose signature fails must not lend its URLs and keys to a log
+    /// that another, verified list authorises.
+    #[tokio::test]
+    async fn an_authorised_log_is_read_from_the_list_that_authorises_it() {
+        let net = FakeNet::start().await;
+        net.publish("usable", &["a"]);
+        net.publish("all", &["a"]);
+        net.reply(
+            "/usable.json",
+            200,
+            FakeNet::list(&[("a", net.url("evil"))]),
+        );
+
+        let default = Rig::new(
+            &net,
+            "custom_logs: [{name: mine, url: 'http://127.0.0.1:1'}]",
+        );
+        assert_eq!(resolved_url(&default, "id-a").await, None);
+
+        let all = Rig::new(&net, "ct_log: {catalog_authority_overrides: {all: true}}");
+        assert_eq!(resolved_url(&all, "id-a").await, Some(net.url("a")));
+    }
 }
