@@ -14,13 +14,14 @@ use certstream_server_rust::config::{
     CtLogConfig, CustomCtLog, MerkleVerification, NamesTiles, StateRecovery, StaticCtLog,
     StreamConfig,
 };
-use certstream_server_rust::ct::static_ct::{IssuerCache, run_static_ct_watcher};
+use certstream_server_rust::ct::static_ct::{IssuerCache, fetch_issuer, run_static_ct_watcher};
 use certstream_server_rust::ct::watcher::run_watcher_with_cache;
-use certstream_server_rust::ct::{CtLog, WatcherContext};
+use certstream_server_rust::ct::{CtLog, ParseOptions, WatcherContext};
 use certstream_server_rust::dedup::DedupFilter;
 use certstream_server_rust::filter::FilterHub;
 use certstream_server_rust::state::StateManager;
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -690,5 +691,77 @@ async fn an_oversized_head_is_rejected() {
         let watch = Watch::start(kind, &log, Some(0), config);
         watch.fails().await;
         assert_eq!(watch.status().last_success, None, "{kind:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_issuer_that_hangs_does_not_hold_a_tile_for_the_request_timeout() {
+    let log = FakeLog::start(|host| {
+        move |_, path: &str| match path {
+            "/checkpoint" => Kind::StaticCt.head(&host, 1024),
+            _ if path.starts_with("/issuer/") => Reply::ok("").after(Duration::from_secs(3600)),
+            _ => Reply::ok(data_tile_with_chain(256, 4, &[[7; 32]])),
+        }
+    })
+    .await;
+    let watch = Watch::start(Kind::StaticCt, &log, Some(0), CtLogConfig::default());
+    let read_after = watch.reaches(1024, 300).await;
+    assert!(read_after < 25.0, "4 tiles took {read_after:.0} s");
+    assert_eq!(log.times("/issuer/").len(), 4);
+}
+
+fn self_signed(name: &str) -> Vec<u8> {
+    let cert = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
+    cert.cert.der().to_vec()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_that_is_not_the_issuer_asked_for_is_not_kept() {
+    let issuer = self_signed("issuer.example");
+    let fingerprint: [u8; 32] = Sha256::digest(&issuer).into();
+    let options = ParseOptions {
+        include_der: false,
+        parse_extensions: false,
+    };
+    for wrong in [b"<html>busy</html>".to_vec(), self_signed("other.example")] {
+        let good = issuer.clone();
+        let broken = FakeLog::start(|_| {
+            move |at, _: &str| {
+                Reply::ok(if at < 30.0 {
+                    wrong.clone()
+                } else {
+                    good.clone()
+                })
+            }
+        })
+        .await;
+        let good = issuer.clone();
+        let sound = FakeLog::start(|_| move |_, _: &str| Reply::ok(good.clone())).await;
+        let client = reqwest::Client::new();
+        let timeout = Duration::from_secs(30);
+        let fetch = async |log: &FakeLog, cache: &IssuerCache| {
+            let url = log.url();
+            tokio::select! {
+                issuer = fetch_issuer(&client, &url, &fingerprint, cache, &None, timeout, options) => issuer,
+                () = secs(3600) => panic!("no answer"),
+            }
+        };
+
+        let shared = IssuerCache::new();
+        assert!(fetch(&broken, &shared).await.is_none());
+        assert!(
+            fetch(&sound, &shared).await.is_some(),
+            "kept for another log"
+        );
+
+        let cache = IssuerCache::new();
+        assert!(fetch(&broken, &cache).await.is_none());
+        assert!(fetch(&broken, &cache).await.is_none());
+        assert_eq!(broken.times("/issuer/").len(), 2, "asked again at once");
+        secs(61).await;
+        assert!(
+            fetch(&broken, &cache).await.is_some(),
+            "kept after a minute"
+        );
     }
 }

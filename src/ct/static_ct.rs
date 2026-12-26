@@ -5,6 +5,7 @@ use p256::ecdsa::VerifyingKey as EcdsaVerifyingKey;
 use p256::pkcs8::DecodePublicKey;
 use quick_cache::sync::Cache;
 use reqwest::Client;
+use sha2::{Digest, Sha256};
 use signed_note::{Note, Verifier as NoteVerifier, VerifierList};
 use static_ct_api::RFC6962Verifier;
 use std::borrow::Cow;
@@ -12,6 +13,7 @@ use std::collections::VecDeque;
 use std::fmt::Write;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, warn};
 
@@ -115,12 +117,15 @@ const MAX_ISSUER_CACHE_SIZE: usize = 10_000;
 /// re-fetching a deterministically broken issuer over the network.
 pub struct IssuerCache {
     cache: Cache<[u8; 32], Option<Arc<ChainCert>>>,
+    /// When a log answered with some other body than the issuer asked for.
+    mismatched: Cache<(String, [u8; 32]), Instant>,
 }
 
 impl IssuerCache {
     pub fn new() -> Self {
         Self {
             cache: Cache::new(MAX_ISSUER_CACHE_SIZE),
+            mismatched: Cache::new(MAX_ISSUER_CACHE_SIZE),
         }
     }
 
@@ -780,16 +785,24 @@ fn partial_tile_read_to(
     }
 }
 
+/// An issuer is a few KB; one that takes longer than this holds up its tile.
+const ISSUER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a log that answered with the wrong body is not asked for that
+/// issuer again: a page served in its place tends to stay for more than a tile.
+const ISSUER_MISMATCH_RETRY: Duration = Duration::from_secs(60);
+
 /// Keyed on the raw fingerprint bytes, so a cache hit renders no hex string.
 /// Only on a cache miss do we compute the hex string for the HTTP URL.
 ///
 /// The fetched DER is parsed once here and cached as `Arc<ChainCert>`;
-/// unparseable issuer blobs are not cached (and yield `None`).
+/// an issuer that does not parse is cached as a negative entry.
 pub async fn fetch_issuer(
     client: &Client,
     base_url: &str,
     fingerprint: &[u8; 32],
     cache: &IssuerCache,
+    limiter: &Option<super::OperatorRateLimiter>,
     timeout: Duration,
     parse_opts: ParseOptions,
 ) -> Option<Arc<ChainCert>> {
@@ -800,6 +813,15 @@ pub async fn fetch_issuer(
         return cached;
     }
 
+    let asked = (base_url.to_string(), *fingerprint);
+    let mismatched = cache.mismatched.get(&asked);
+    if mismatched.is_some_and(|at| at.elapsed() < ISSUER_MISMATCH_RETRY) {
+        return None;
+    }
+
+    if let Some(limiter) = limiter {
+        limiter.tick().await;
+    }
     // Distinct from a cache miss: this counts issuers we actually go to the
     // network for, which a miss does not imply (the pre-warm path dedupes
     // fingerprints before fetching).
@@ -810,37 +832,40 @@ pub async fn fetch_issuer(
     let base = base_url.trim_end_matches('/');
     let url = format!("{}/issuer/{}", base, hex);
 
-    match client.get(&url).timeout(timeout).send().await {
-        Ok(resp) if resp.status().is_success() => match super::read_body(resp, super::MAX_SMALL_BODY_BYTES).await {
-            Ok(bytes) => match parse_certificate_with_options(&bytes, parse_opts) {
-                Some(leaf) => {
-                    let cert = Arc::new(ChainCert::from(leaf));
-                    cache.insert(*fingerprint, Arc::clone(&cert));
-                    metrics::gauge!("certstream_issuer_cache_size").set(cache.len() as f64);
-                    Some(cert)
-                }
-                None => {
-                    // Negative-cache the verdict: the endpoint answered 200 but
-                    // the DER is broken — refetching won't change that.
-                    cache.insert_unparseable(*fingerprint);
-                    debug!(url = %url, "issuer DER failed to parse");
-                    None
-                }
-            },
-            Err(e) => {
-                debug!(url = %url, error = %e, "failed to read issuer response body");
-                None
-            }
-        },
+    let failed = |reason: String| {
+        metrics::counter!("certstream_issuer_fetch_failures").increment(1);
+        debug!(url = %url, reason, "failed to fetch issuer; chains go out without it");
+        None
+    };
+    let request = client.get(&url).timeout(timeout.min(ISSUER_TIMEOUT));
+    let resp = match request.send().await {
+        Ok(resp) if resp.status().is_success() => resp,
         Ok(resp) => {
-            debug!(url = %url, status = %resp.status(), "issuer fetch returned non-success");
-            None
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                super::note_rate_limited(limiter);
+            }
+            return failed(resp.status().to_string());
         }
-        Err(e) => {
-            debug!(url = %url, error = %e, "failed to fetch issuer");
-            None
-        }
+        Err(e) => return failed(e.to_string()),
+    };
+    let bytes = match super::read_body(resp, super::MAX_SMALL_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(e) => return failed(e.to_string()),
+    };
+    if Sha256::digest(&bytes).as_slice() != fingerprint {
+        warn!(url = %url, "log served something else than the issuer asked for");
+        cache.mismatched.insert(asked, Instant::now());
+        return failed("body does not match its fingerprint".into());
     }
+    let Some(leaf) = parse_certificate_with_options(&bytes, parse_opts) else {
+        // The body is the right one, so fetching it again would not help.
+        cache.insert_unparseable(*fingerprint);
+        return failed("DER failed to parse".into());
+    };
+    let cert = Arc::new(ChainCert::from(leaf));
+    cache.insert(*fingerprint, Arc::clone(&cert));
+    metrics::gauge!("certstream_issuer_cache_size").set(cache.len() as f64);
+    Some(cert)
 }
 
 /// Hard ceiling on a single decompressed tile. A static-CT tile is at most
@@ -1924,12 +1949,14 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                             let client = client.clone();
                             let base_url = base_url.clone();
                             let issuer_cache = issuer_cache.clone();
+                            let rate_limiter = rate_limiter.clone();
                             async move {
                                 let _ = fetch_issuer(
                                     &client,
                                     &base_url,
                                     &fp,
                                     &issuer_cache,
+                                    &rate_limiter,
                                     timeout,
                                     issuer_parse_opts,
                                 )
@@ -2423,7 +2450,7 @@ mod tests {
         let base = format!("http://{addr}");
         let client = reqwest::Client::new();
         let cache = Arc::new(IssuerCache::new());
-        let fp = [0xab; 32];
+        let fp: [u8; 32] = Sha256::digest(issuer_der.as_slice()).into();
         let opts = ParseOptions {
             include_der: false,
             parse_extensions: false,
@@ -2434,6 +2461,7 @@ mod tests {
             &base,
             &fp,
             &cache,
+            &None,
             std::time::Duration::from_secs(2),
             opts,
         )
@@ -2450,6 +2478,7 @@ mod tests {
             &base,
             &fp,
             &cache,
+            &None,
             std::time::Duration::from_secs(2),
             opts,
         )
@@ -2467,6 +2496,7 @@ mod tests {
             &base,
             &fp2,
             &cache,
+            &None,
             std::time::Duration::from_secs(2),
             opts,
         )
