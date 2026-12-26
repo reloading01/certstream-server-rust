@@ -247,9 +247,7 @@ pub fn verify_checkpoint_signature(
         return SigCheck::Unverifiable("verifier init failed");
     };
     let Ok(note) = Note::from_bytes(checkpoint_text.as_bytes()) else {
-        // parse_checkpoint already validated the checkpoint body, so a signed-note
-        // parse mismatch is a format quirk, not proof of forgery — don't reject.
-        return SigCheck::Unverifiable("could not parse signed note");
+        return SigCheck::Failed("not a signed note");
     };
     // A single-verifier list: `verify` returns Ok only when our key signed and
     // the signature verified; a present-but-wrong signature under our key is an
@@ -263,10 +261,6 @@ pub fn verify_checkpoint_signature(
     }
 }
 
-/// Apply the configured checkpoint-signature policy after a checkpoint parses.
-/// Returns `true` if the checkpoint should be accepted; only `enforce` mode on
-/// a `Failed` outcome returns `false`.
-#[allow(clippy::too_many_arguments)]
 /// NATS subjects are dot-delimited tokens; a log description contains spaces,
 /// quotes and dots of its own, any of which would silently reshape the
 /// subject hierarchy.
@@ -400,6 +394,8 @@ struct CheckpointSignature {
     state: VerificationState,
 }
 
+/// Applies `checkpoint_signature_mode`: only `enforce` turns a checkpoint down,
+/// and only one that failed the check.
 fn accept_checkpoint_signature(
     checkpoint_text: &str,
     expected_origin: &str,
@@ -2949,6 +2945,23 @@ mod tests {
             verify_checkpoint_signature(&tampered, WILLOW_ORIGIN, Some(WILLOW_KEY_B64)),
             SigCheck::Failed(_)
         ));
+    }
+
+    /// Leaving the signature out must not get further than a wrong one.
+    #[test]
+    fn verify_checkpoint_signature_missing_fails() {
+        let (body, _) = WILLOW_CHECKPOINT.split_once("\n\n").unwrap();
+        for text in [
+            format!("{body}\n"),
+            format!("{body}\n\n"),
+            format!("{body}\n\nnot a signature\n"),
+        ] {
+            let outcome = verify_checkpoint_signature(&text, WILLOW_ORIGIN, Some(WILLOW_KEY_B64));
+            assert!(
+                matches!(outcome, SigCheck::Failed(_)),
+                "{text:?}: {outcome:?}"
+            );
+        }
     }
 
     #[test]

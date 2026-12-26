@@ -52,6 +52,10 @@ docker compose up --no-start && docker compose cp state.json certstream-server-r
 - One public address can open 32 different filters. More get a 400, as does a filter term longer than a domain name can be (253 characters). Per-IP limits count an IPv6 /64 as one client. With `trusted_proxies` set, the account limit headers are accepted only from those proxies.
 - `signature_algorithm` names the real hash of RSA-PSS certificates, which were all shown as SHA-256.
 
+**Watching the logs**
+
+- `checkpoint_signature_mode: enforce` also rejects a checkpoint without any signature. Removing the signature used to get past it.
+
 **Backfill**
 
 - `--backfill` retries failed requests and exits with 1 if any part of the range is missing, listing it as `missing entries: 100-199`. It used to skip a failed window and exit with 0. Its log goes to stderr, so stdout holds only records.
