@@ -35,12 +35,21 @@ docker run --rm --user 0 -v <volume>:/data ghcr.io/reloading01/certstream-server
 - That user must also be able to read a mounted TLS key. `--user 0 -w /` restores the old behaviour.
 - Configs mounted at `/app/config.yaml`, `/config.yaml` and `/etc/certstream/config.yaml` are all read. The first one was ignored before.
 - docker-compose.yml no longer overrides `config.yaml`, so SSE is off unless you enable it, and `HOST` is not used. A port set in the YAML file has to be given as `PORT` too. Grafana and Prometheus listen on 127.0.0.1; if `.env` has an address in `PROMETHEUS_PORT` or `GRAFANA_PORT`, keep only the port.
-- Compose keeps state on a named volume. Copy `/certstream_state.json` out of the old container before replacing it, or the logs start near their heads.
+- Compose keeps state on a named volume. The old one kept it inside the container, so move it before the first start of the new version, or the logs start near their heads:
+
+```bash
+docker compose cp certstream-server-rust:/certstream_state.json state.json
+```
+
+```bash
+docker compose up --no-start && docker compose cp state.json certstream-server-rust:/var/lib/certstream/
+```
+
 
 **Clients**
 
 - A WebSocket client that misses 1000 messages within a minute gets close code 1008, `too many messages missed`; the connection used to end without one. This now covers compressed connections. A stopping server sends 1001. A client message over 64 KiB closes the connection with 1009.
-- One public address can open 32 different filters, more get a 400. Per-IP limits count an IPv6 /64 as one client. With `trusted_proxies` set, the account limit headers are accepted only from those proxies.
+- One public address can open 32 different filters. More get a 400, as does a filter term longer than a domain name can be (253 characters). Per-IP limits count an IPv6 /64 as one client. With `trusted_proxies` set, the account limit headers are accepted only from those proxies.
 - `signature_algorithm` names the real hash of RSA-PSS certificates, which were all shown as SHA-256.
 
 **Monitoring**

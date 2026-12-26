@@ -554,11 +554,10 @@ impl LogCounters {
     }
 }
 
-/// Serialize and broadcast a certificate message to all subscribers.
-///
-/// Idle-server optimisation: skip the (up to) three-format JSON serialisation
-/// entirely when no WebSocket/SSE subscriber is listening. The cache push and
-/// stats updates still run so REST clients of `/api/cert/{hash}` keep working.
+pub(crate) fn ingest_delay_gauge(log: &str) -> metrics::Gauge {
+    metrics::gauge!("certstream_ct_log_ingest_delay_seconds", "log" => log.to_string())
+}
+
 /// How far behind wall-clock the newest entry a watcher just ingested is.
 ///
 /// `certstream_ct_log_lag_entries` answers "how many records behind the head
@@ -576,8 +575,7 @@ pub fn record_ingest_delay(log_name: &str, newest_submission_secs: f64, now_secs
     if newest_submission_secs <= 0.0 {
         return;
     }
-    metrics::gauge!("certstream_ct_log_ingest_delay_seconds", "log" => log_name.to_string())
-        .set((now_secs - newest_submission_secs).max(0.0));
+    ingest_delay_gauge(log_name).set((now_secs - newest_submission_secs).max(0.0));
 }
 
 /// Publish an entry read from a names tile.
@@ -645,6 +643,8 @@ pub struct BroadcastTargets<'a> {
     pub resume: Option<&'a crate::resume::ResumeBuffer>,
 }
 
+/// Serializes a certificate and sends it to every subscriber. Without one, only
+/// the cache and the counters are updated.
 pub fn broadcast_cert(msg: CertificateMessage, cached: CachedCert, to: &BroadcastTargets<'_>) {
     let BroadcastTargets {
         tx,
@@ -683,13 +683,14 @@ pub fn broadcast_cert(msg: CertificateMessage, cached: CachedCert, to: &Broadcas
             + serialized.lite.len()
             + serialized.domains_only.len()
             + serialized.v2.len();
-        let _ = tx.send(serialized);
-        stats.messages_sent.fetch_add(1, Ordering::Relaxed);
+        if tx.send(serialized).is_ok() {
+            stats.messages_sent.fetch_add(1, Ordering::Relaxed);
+            counters.sent.increment(1);
+        }
         stats
             .bytes_serialized
             .fetch_add(serialized_size as u64, Ordering::Relaxed);
         metrics::counter!("certstream_bytes_serialized_total").increment(serialized_size as u64);
-        counters.sent.increment(1);
     }
 }
 
@@ -812,6 +813,46 @@ mod broadcast_tests {
         ] {
             assert!(page.lines().any(|line| line == series), "{series}: {page}");
         }
+    }
+
+    /// The resume buffer makes every message get serialized, client or not.
+    #[test]
+    fn a_message_only_kept_for_resuming_is_not_sent() {
+        let (tx, _) = broadcast::channel::<Arc<PreSerializedMessage>>(16);
+        let stats = ServerStats::new();
+        broadcast_cert(
+            dummy_msg(),
+            dummy_cached(),
+            &BroadcastTargets {
+                tx: &tx,
+                cache: &CertificateCache::new(10),
+                stats: &stats,
+                counters: &LogCounters::new("t", "id"),
+                streams: &StreamConfig::default(),
+                retain_leaf: false,
+                resume: crate::resume::ResumeBuffer::new(60).as_deref(),
+            },
+        );
+        assert!(stats.bytes_serialized.load(Ordering::Relaxed) > 0);
+        assert_eq!(stats.messages_sent.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_names_entry_counts_without_a_client() {
+        let (tx, _) = broadcast::channel::<Arc<PreSerializedMessage>>(16);
+        let stats = ServerStats::new();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let counters = metrics::with_local_recorder(&recorder, || LogCounters::new("t", "id"));
+        let tile = bytes::Bytes::from_static(br#"{"Timestamp":1,"DNS":["a.example"]}"#);
+        let entry = names_tiles::parse_names_tile(tile).remove(0).unwrap();
+        broadcast_names(&entry, &tx, &stats, &counters);
+        assert_eq!(stats.certificates_processed.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.messages_sent.load(Ordering::Relaxed), 0);
+        let page = recorder.handle().render();
+        assert!(
+            page.contains(r#"_processed_total{log="t",source_id="id"} 1"#),
+            "{page}"
+        );
     }
 
     #[test]

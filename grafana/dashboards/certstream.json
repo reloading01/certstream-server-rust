@@ -741,7 +741,7 @@
       "type": "timeseries",
       "targets": [
         {
-          "expr": "rate(certstream_duplicates_filtered[5m]) / clamp_min(sum(rate(certstream_certificates_processed_total[5m])) + rate(certstream_duplicates_filtered[5m]), 1)",
+          "expr": "sum(rate(certstream_duplicates_filtered[5m])) / clamp_min(sum(rate(certstream_certificates_processed_total[5m])) + sum(rate(certstream_duplicates_filtered[5m])), 1)",
           "legendFormat": "Dedup ratio",
           "refId": "A"
         }

@@ -306,6 +306,7 @@ impl LogTracker {
         // A log that moved is watched under the same name at its new address.
         if !self.logs.iter().any(|other| other.name == log.name) {
             last_success_gauge(&log.name).set(f64::NAN);
+            crate::ct::ingest_delay_gauge(&log.name).set(f64::NAN);
             lag_gauge(&log.name).set(0.0);
         }
     }
@@ -823,9 +824,11 @@ mod tests {
 
             tracker.update("https://a2", 3, 10);
             assert_eq!(gauge(LAG, "A"), 7.0);
+            crate::ct::ingest_delay_gauge("A").set(90.0);
             tracker.deregister("https://a2");
             assert!(gauge(LAST_SUCCESS, "A").is_nan());
             assert_eq!(gauge(LAG, "A"), 0.0);
+            assert!(gauge("certstream_ct_log_ingest_delay_seconds", "A").is_nan());
             assert_eq!(gauge(LAST_SUCCESS, "B"), 0.0);
         });
     }
