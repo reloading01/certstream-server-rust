@@ -265,7 +265,8 @@ mod tests {
     use std::fs;
 
     fn temp_state_path(name: &str) -> String {
-        format!("/tmp/certstream_test_state_{}.json", name)
+        let file = format!("certstream_test_state_{name}_{}.json", std::process::id());
+        std::env::temp_dir().join(file).display().to_string()
     }
 
     fn cleanup_file(path: &str) {
