@@ -10,23 +10,31 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::{Body, Bytes, HttpBody};
+use axum::http::{Request, Version};
+use axum::response::Response;
 use axum_server::accept::Accept;
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
+use futures::TryFutureExt;
 use futures::future::BoxFuture;
+use hyper::body::{Frame, SizeHint};
 use hyper_util::rt::TokioTimer;
+use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::time::Sleep;
+use tokio::time::{Instant, Sleep};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use tower::Service;
 use tracing::info;
 
 pub struct Limits {
     /// From the start of a connection to the first byte of its first response.
     pub first_response: Duration,
     /// Until the next request on a kept-alive connection has arrived. Longer
-    /// than reverse proxies keep an idle one, so that they close it first.
+    /// than reverse proxies keep an idle one, so that they close it first. An
+    /// HTTP/2 response counts for as long as the client takes parts of it.
     pub next_request: Duration,
     /// Without the client taking any part of what is being written to it.
     pub write_stall: Duration,
@@ -83,6 +91,7 @@ pub async fn serve(
         .acceptor(Acceptor {
             tls: tls.map(RustlsAcceptor::new),
             first_response: limits.first_response,
+            next_request: limits.next_request,
             write_stall: limits.write_stall,
             slots: Arc::new(Semaphore::new(limits.connections)),
         });
@@ -112,20 +121,22 @@ pub async fn serve(
 struct Acceptor {
     tls: Option<RustlsAcceptor>,
     first_response: Duration,
+    next_request: Duration,
     write_stall: Duration,
     slots: Arc<Semaphore>,
 }
 
 impl<S: Send + 'static> Accept<TcpStream, S> for Acceptor {
     type Stream = ClientStream;
-    type Service = S;
-    type Future = BoxFuture<'static, io::Result<(ClientStream, S)>>;
+    type Service = Watched<S>;
+    type Future = BoxFuture<'static, io::Result<(ClientStream, Watched<S>)>>;
 
     fn accept(&self, tcp: TcpStream, service: S) -> Self::Future {
         let slot = Arc::clone(&self.slots).try_acquire_owned();
         let Self {
             tls,
             first_response,
+            next_request,
             write_stall,
             ..
         } = self.clone();
@@ -138,15 +149,94 @@ impl<S: Send + 'static> Accept<TcpStream, S> for Acceptor {
                 Some(tls) => Box::new(tls.accept(tcp, ()).await?.0),
                 None => Box::new(tcp),
             };
+            let activity = Activity::default();
             let stream = ClientStream {
                 io,
                 first_response: Some(Box::pin(tokio::time::sleep(first_response))),
+                activity: activity.clone(),
+                next_request,
+                idle: Box::pin(tokio::time::sleep(next_request)),
                 write_stall,
                 stalled: None,
                 _slot: slot,
             };
-            Ok((stream, service))
+            Ok((stream, Watched { service, activity }))
         })
+    }
+}
+
+/// When an HTTP/2 connection last had a request or gave away a part of a
+/// response. hyper closes an idle HTTP/1 connection itself, but keeps an
+/// HTTP/2 one for as long as the client answers pings. `None` for HTTP/1.
+#[derive(Clone)]
+struct Activity(Arc<Mutex<Option<Instant>>>);
+
+impl Default for Activity {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(Some(Instant::now()))))
+    }
+}
+
+/// Reports the requests of a connection and what it takes of the responses.
+#[derive(Clone)]
+struct Watched<S> {
+    service: S,
+    activity: Activity,
+}
+
+impl<S, B> Service<Request<B>> for Watched<S>
+where
+    S: Service<Request<B>, Response = Response>,
+    S::Future: Send + 'static,
+{
+    type Response = Response;
+    type Error = S::Error;
+    type Future = BoxFuture<'static, Result<Response, S::Error>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.service.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: Request<B>) -> Self::Future {
+        let http2 = request.version() == Version::HTTP_2;
+        *self.activity.0.lock() = http2.then(Instant::now);
+        let response = self.service.call(request);
+        if !http2 {
+            return Box::pin(response);
+        }
+        let activity = self.activity.clone();
+        Box::pin(
+            response.map_ok(|response| {
+                response.map(|inner| Body::new(WatchedBody { inner, activity }))
+            }),
+        )
+    }
+}
+
+struct WatchedBody {
+    inner: Body,
+    activity: Activity,
+}
+
+impl HttpBody for WatchedBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let frame = ready!(Pin::new(&mut self.inner).poll_frame(cx));
+        *self.activity.0.lock() = Some(Instant::now());
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
     }
 }
 
@@ -158,6 +248,9 @@ struct ClientStream {
     /// Gone once the first response byte is written. hyper has no limit of its
     /// own for the bytes it tells HTTP/1 and HTTP/2 apart by.
     first_response: Option<Pin<Box<Sleep>>>,
+    activity: Activity,
+    next_request: Duration,
+    idle: Pin<Box<Sleep>>,
     write_stall: Duration,
     /// Running while the client takes nothing of what is being written to it.
     stalled: Option<Pin<Box<Sleep>>>,
@@ -190,13 +283,24 @@ impl AsyncRead for ClientStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let read = Pin::new(&mut self.io).poll_read(cx, buf);
-        if read.is_pending()
-            && let Some(deadline) = &mut self.first_response
-        {
+        if read.is_ready() {
+            return read;
+        }
+        if let Some(deadline) = &mut self.first_response {
             ready!(deadline.as_mut().poll(cx));
             return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
         }
-        read
+        loop {
+            let Some(last) = *self.activity.0.lock() else {
+                return Poll::Pending;
+            };
+            ready!(self.idle.as_mut().poll(cx));
+            let until = last + self.next_request;
+            if until <= Instant::now() {
+                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+            }
+            self.idle.as_mut().reset(until);
+        }
     }
 }
 
@@ -239,12 +343,10 @@ impl AsyncWrite for ClientStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::{Body, Bytes};
     use axum::extract::State;
     use axum::routing::get;
     use futures::StreamExt;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Instant;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::time::timeout;
 
@@ -378,6 +480,59 @@ mod tests {
         let mut client = server.send(REQUEST).await;
         assert!(response(&mut client).await.starts_with("HTTP/1.1 200"));
         assert!(is_closed(&mut client).await);
+    }
+
+    /// A client that answers every HTTP/2 ping, and `true` if the server ended
+    /// the connection within two seconds.
+    async fn http2_is_closed(server: &Running, window: u32, path: Option<&str>) -> bool {
+        let mut client = server.send(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await;
+        let mut frames = vec![0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4];
+        frames.extend(window.to_be_bytes());
+        if let Some(path) = path {
+            // GET, http, then the path and the host spelled out (RFC 7541).
+            let mut headers = vec![0x82, 0x86, 0x44, path.len() as u8];
+            headers.extend(path.bytes());
+            headers.extend(b"\x41\x04test");
+            frames.extend([0, 0, headers.len() as u8, 1, 5, 0, 0, 0, 1]);
+            frames.extend(headers);
+        }
+        client.write_all(&frames).await.unwrap();
+        let answer_pings = async {
+            loop {
+                let mut head = [0; 9];
+                if client.read_exact(&mut head).await.is_err() {
+                    return;
+                }
+                let len = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+                let mut payload = vec![0; len as usize];
+                if client.read_exact(&mut payload).await.is_err() {
+                    return;
+                }
+                if head[3] == 6 && head[4] == 0 {
+                    head[4] = 1;
+                    let _ = client.write_all(&[&head[..], &payload].concat()).await;
+                }
+            }
+        };
+        timeout(Duration::from_secs(2), answer_pings).await.is_ok()
+    }
+
+    #[tokio::test]
+    async fn an_http2_client_that_only_answers_pings_is_closed() {
+        let short = Limits {
+            next_request: SHORT,
+            ..limits()
+        };
+        let server = Running::start(None, short).await;
+        assert!(http2_is_closed(&server, 65_535, None).await, "no request");
+        assert!(
+            http2_is_closed(&server, 0, Some("/ticks")).await,
+            "takes nothing of the response"
+        );
+        assert!(
+            !http2_is_closed(&server, 65_535, Some("/ticks")).await,
+            "a stream being read was cut"
+        );
     }
 
     #[tokio::test]
