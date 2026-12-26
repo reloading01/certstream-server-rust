@@ -848,55 +848,26 @@ mod broadcast_tests {
 
     /// Burst semantics: a bucket of N allows N immediate ticks, then the
     /// (N+1)th must wait ~min_interval. Long-run rate is unchanged.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn operator_limiter_burst_allows_n_then_throttles() {
         let limiter = OperatorLimiter::with_burst(std::time::Duration::from_millis(100), 3);
-
-        let t0 = Instant::now();
-        for _ in 0..3 {
-            limiter.tick().await;
-        }
-        assert!(
-            t0.elapsed() < std::time::Duration::from_millis(50),
-            "first `burst` ticks must not wait, got {:?}",
-            t0.elapsed()
-        );
-
-        let t1 = Instant::now();
-        limiter.tick().await;
-        assert!(
-            t1.elapsed() >= std::time::Duration::from_millis(80),
-            "tick beyond the burst must wait ~min_interval, got {:?}",
-            t1.elapsed()
-        );
+        assert_eq!(tick_waits_ms(&limiter, 5).await, [0, 0, 0, 100, 100]);
     }
 
-    /// Direct OperatorLimiter timing test for #7. Two back-to-back ticks must
-    /// take at least `min_interval` wall time when the limiter is contended.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn operator_limiter_enforces_min_interval() {
-        let limiter = Arc::new(OperatorLimiter::with_burst(
-            std::time::Duration::from_millis(100),
-            1,
-        ));
-        // First tick consumes the seeded "in the past" credit, returns immediately.
-        let t0 = Instant::now();
-        limiter.tick().await;
-        let first = t0.elapsed();
-        assert!(
-            first < std::time::Duration::from_millis(20),
-            "first tick should be fast (seeded), got {:?}",
-            first
-        );
+        let limiter = OperatorLimiter::with_burst(std::time::Duration::from_millis(100), 1);
+        assert_eq!(tick_waits_ms(&limiter, 3).await, [0, 100, 100]);
+    }
 
-        // Second tick must wait ~100ms.
-        let t1 = Instant::now();
-        limiter.tick().await;
-        let second = t1.elapsed();
-        assert!(
-            second >= std::time::Duration::from_millis(90),
-            "second tick should respect min_interval, got {:?}",
-            second
-        );
+    /// How long each of `ticks` ticks in a row waited, on a paused clock.
+    async fn tick_waits_ms(limiter: &OperatorLimiter, ticks: usize) -> Vec<u128> {
+        let mut waits = Vec::new();
+        for _ in 0..ticks {
+            let start = tokio::time::Instant::now();
+            limiter.tick().await;
+            waits.push(start.elapsed().as_millis());
+        }
+        waits
     }
 }
