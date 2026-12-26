@@ -1198,7 +1198,8 @@ impl WorkerKind {
 /// Start a watcher for every log in `logs` that has none yet, attaching the
 /// per-operator rate limiter it shares with the other logs of its operator.
 /// Logs already running are left untouched — that is what preserves their
-/// position across a refresh. Returns the number newly started.
+/// position across a refresh — unless the log has a new address, in which case
+/// its watcher is replaced. Returns the number newly started.
 #[allow(clippy::too_many_arguments)]
 fn spawn_pool(
     family: &'static str,
@@ -1215,6 +1216,24 @@ fn spawn_pool(
     if !enabled {
         info!(family, "watchers disabled by config");
         return 0;
+    }
+
+    for log in &logs {
+        let url = log.normalized_url();
+        if let std::collections::hash_map::Entry::Occupied(entry) =
+            pool.running.entry(watcher_key(log))
+            && entry.get().url != url
+        {
+            let old = entry.remove();
+            info!(log = %old.name, from = %old.url, to = %url, "log has a new address, following it");
+            old.cancel.cancel();
+            log_tracker.deregister(&old.url);
+            // Positions are keyed by URL.
+            if let Some(index) = ctx.state_manager.get_index(&old.url) {
+                let tree_size = ctx.state_manager.get_tree_size(&old.url).unwrap_or(index);
+                ctx.state_manager.update_index(&url, index, tree_size);
+            }
+        }
     }
 
     let fresh: Vec<ct::CtLog> = logs
@@ -2544,5 +2563,41 @@ mod tests {
                 "{limits}: {interval:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_log_that_changes_address_is_followed_from_its_position() {
+        let net = FakeNet::start().await;
+        let listed_at = |path: &str| FakeNet::list(&[("a", net.url(path))]);
+        let sizes = r#"{"tree_size":20000}"#;
+        net.reply("/old/ct/v1/get-sth", 200, sizes);
+        net.reply("/new/ct/v1/get-sth", 200, sizes);
+        net.sign("usable", listed_at("old"));
+        let rig = Rig::new(&net, "");
+        rig.ctx
+            .state_manager
+            .update_index(&net.url("old"), 5_000, 20_000);
+        rig.boot().await;
+        let old_watcher = rig.pool.lock().running["id:id-a"].cancel.clone();
+
+        net.sign("usable", listed_at("new"));
+        rig.refresh_every(REFRESH);
+        let first_read = "/new/ct/v1/get-entries?start=";
+        let hits = net.hits.clone();
+        until(|| hits.lock().iter().any(|hit| hit.starts_with(first_read))).await;
+
+        let hits = hits.lock().clone();
+        let first = hits.iter().find(|hit| hit.starts_with(first_read)).unwrap();
+        assert!(
+            first.starts_with("/new/ct/v1/get-entries?start=5000&"),
+            "{first}"
+        );
+        assert!(old_watcher.is_cancelled());
+        let tracked = rig.ctx.tracker.get_all();
+        assert_eq!(
+            tracked.iter().map(|l| &l.url).collect::<Vec<_>>(),
+            [&net.url("new")]
+        );
+        assert_eq!(rig.running(), ["a"]);
     }
 }
