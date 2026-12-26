@@ -220,6 +220,31 @@ pub async fn handle_v2_stream(
     upgrade(req, state, addr, StreamType::V2, &params)
 }
 
+/// `/latest.json` of the original certstream server: 25 lite messages, newest
+/// first. Collected on request, because a standing subscriber would have every
+/// certificate serialized with nobody connected.
+pub async fn latest_json(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    const COUNT: usize = 25;
+    const WAIT: Duration = Duration::from_secs(3);
+
+    let mut rx = state.tx.subscribe();
+    let mut messages = Vec::with_capacity(COUNT);
+    let _ = timeout(WAIT, async {
+        while messages.len() < COUNT {
+            match rx.recv().await {
+                Ok(msg) => messages.push(msg.lite.clone()),
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+    .await;
+    messages.reverse();
+    let messages: Vec<&str> = messages.iter().map(Utf8Bytes::as_str).collect();
+    let body = format!(r#"{{"messages":[{}]}}"#, messages.join(","));
+    ([(header::CONTENT_TYPE, "application/json")], body)
+}
+
 /// Checks an HTTP/1.1 WebSocket upgrade request (RFC 6455 §4.2.1) and returns
 /// its `Sec-WebSocket-Key`.
 fn handshake_key(req: &Request) -> Result<&HeaderValue, (StatusCode, &'static str)> {

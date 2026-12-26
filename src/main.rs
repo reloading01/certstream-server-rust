@@ -51,8 +51,8 @@ use rate_limit::RateLimiter;
 use sse::handle_sse_stream;
 use state::StateManager;
 use websocket::{
-    handle_domains_only, handle_full_stream, handle_lite_stream, handle_v2_stream, AppState,
-    ConnectionCounter,
+    handle_domains_only, handle_full_stream, handle_lite_stream, handle_v2_stream, latest_json,
+    AppState, ConnectionCounter,
 };
 
 // The workload alloc/frees multi-MB tile and batch buffers across ~100 watcher
@@ -1499,10 +1499,14 @@ fn build_router(protocols: &config::ProtocolConfig, config: &Config, deps: Route
             ws_router = ws_router.route("/", get(handle_lite_stream));
         }
         if streams.full {
-            ws_router = ws_router.route("/full-stream", get(handle_full_stream));
+            ws_router = ws_router
+                .route("/full-stream", get(handle_full_stream))
+                .route("/full-stream/", get(handle_full_stream));
         }
         if streams.domains_only {
-            ws_router = ws_router.route("/domains-only", get(handle_domains_only));
+            ws_router = ws_router
+                .route("/domains-only", get(handle_domains_only))
+                .route("/domains-only/", get(handle_domains_only));
         }
         if streams.v2 {
             ws_router = ws_router.route("/v2", get(handle_v2_stream));
@@ -1510,6 +1514,12 @@ fn build_router(protocols: &config::ProtocolConfig, config: &Config, deps: Route
         let ws_router = ws_router.with_state(state.clone());
         protected_app = protected_app.merge(ws_router);
         info!("WebSocket protocol enabled");
+    }
+
+    // Real certificates, so unlike the fixed example it is a protected route.
+    if protocols.example_json && streams.lite {
+        let latest = get(latest_json).with_state(state.clone());
+        protected_app = protected_app.route("/latest.json", latest);
     }
 
     if protocols.sse {
@@ -1885,6 +1895,24 @@ mod tests {
 
         rig.boot().await;
         assert_eq!(state.get_index(&net.url("new")), Some(5_000));
+    }
+
+    /// Addresses the original certstream server answered on.
+    #[tokio::test]
+    async fn the_original_addresses_are_served() {
+        let (router, _) = router_for("", None);
+        for path in ["/full-stream", "/full-stream/", "/domains-only", "/domains-only/"] {
+            // Found, and refused for not being an upgrade.
+            assert_eq!(status(&router, path, &[]).await, 400, "{path}");
+        }
+        assert_eq!(status(&router, "/example.json", &[]).await, 200);
+
+        let closed = "auth: {enabled: true, tokens: [t]}\nstreams: {full: false}\n";
+        let (router, _) = router_for(closed, None);
+        assert_eq!(status(&router, "/domains-only/", &[]).await, 401);
+        assert_eq!(status(&router, "/latest.json", &[]).await, 401);
+        let token = [("authorization", "Bearer t")];
+        assert_eq!(status(&router, "/full-stream/", &token).await, 404);
     }
 
     /// A log's identity across refreshes is its key hash, not its URL: an

@@ -22,7 +22,7 @@ use certstream_server_rust::deflate::DeflateHub;
 use certstream_server_rust::middleware::ConnectionLimiter;
 use certstream_server_rust::models::PreSerializedMessage;
 use certstream_server_rust::sse::handle_sse_stream;
-use certstream_server_rust::websocket::{handle_lite_stream, AppState, ConnectionCounter};
+use certstream_server_rust::websocket::{handle_lite_stream, latest_json, AppState, ConnectionCounter};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -76,6 +76,7 @@ impl Harness {
         let app = Router::new()
             .route("/", get(handle_lite_stream))
             .route("/sse", get(handle_sse_stream))
+            .route("/latest.json", get(latest_json))
             .with_state(state);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -627,4 +628,38 @@ async fn a_compressed_client_message_is_held_to_the_same_rules() {
         let end = move || read_until_end(&mut sock, Duration::from_secs(3)).1;
         assert!(tokio::task::spawn_blocking(end).await.unwrap(), "still open: {request}");
     }
+}
+
+/// `/latest.json` answers with the certificates that arrive next, newest first,
+/// and does not wait for all 25 on a quiet server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn latest_json_returns_recent_lite_messages() {
+    let h = Harness::start().await;
+    let get = |addr| async move {
+        let body = reqwest::get(format!("http://{addr}/latest.json")).await.unwrap();
+        body.json::<serde_json::Value>().await.unwrap()
+    };
+    assert_eq!(get(h.addr).await, serde_json::json!({"messages": []}));
+
+    let request = tokio::spawn(get(h.addr));
+    while h.tx.receiver_count() == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for i in 0..40 {
+        let _ = h.tx.send(Arc::new(PreSerializedMessage {
+            full: Utf8Bytes::from_static(""),
+            lite: format!(r#"{{"message_type":"certificate_update","n":{i}}}"#).into(),
+            domains_only: Utf8Bytes::from_static(""),
+            v2: Utf8Bytes::from_static(""),
+            leaf: None,
+        }));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let numbers: Vec<_> = request.await.unwrap()["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["n"].as_u64().unwrap())
+        .collect();
+    assert_eq!(numbers, (0..25).rev().collect::<Vec<_>>());
 }
