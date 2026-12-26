@@ -741,6 +741,7 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                 let parse_result: Result<EntriesResponse, String> = {
                     json_buf.clear();
                     json_buf.extend_from_slice(&body);
+                    drop(body);
                     simd_json::from_slice::<EntriesResponse>(&mut json_buf)
                         .map_err(|e| e.to_string())
                 };
