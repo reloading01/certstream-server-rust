@@ -142,10 +142,12 @@ impl StateManager {
 
     /// Where a watcher starts reading: the position a save would write, so one
     /// started again in this process re-reads what the last one never queued.
+    /// One that stopped before its first update left only the acknowledged one.
     pub fn get_index(&self, log_url: &str) -> Option<u64> {
-        self.states
-            .get(log_url)
-            .map(|s| self.savable_index(log_url, s.current_index))
+        match self.states.get(log_url) {
+            Some(s) => Some(self.savable_index(log_url, s.current_index)),
+            None => self.ack_gate.load().as_ref()?.acked_index(log_url),
+        }
     }
 
     /// Last persisted tree_size for this log, used by static-CT watchers to
@@ -548,6 +550,19 @@ mod tests {
         manager.save_if_dirty().await;
         assert!(!Path::new(&path).exists(), "nothing is left to save");
         cleanup_file(&path);
+    }
+
+    /// A log's first watcher anchors the acknowledged position at the head. If
+    /// it stops before its first batch, the next one has to start there too.
+    #[test]
+    fn a_log_without_a_record_resumes_at_its_acknowledged_position() {
+        let manager = StateManager::new(None, StateRecovery::Fresh).unwrap();
+        let acks = Arc::new(crate::nats::AckTracker::default());
+        manager.gate_saves_on_acks(Arc::clone(&acks));
+        assert_eq!(manager.get_index("log1"), None);
+
+        acks.resume_at("log1", 2_000);
+        assert_eq!(manager.get_index("log1"), Some(2_000));
     }
 
     #[test]
