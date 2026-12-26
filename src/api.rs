@@ -290,8 +290,8 @@ impl LogTracker {
     /// Drop a log the server has stopped watching, so `/api/logs` and the
     /// health rollup stop counting a watcher that no longer exists.
     ///
-    /// The exporter cannot delete a series, so the log's gauges become NaN,
-    /// which no alert matches, instead of keeping their last value.
+    /// The exporter cannot delete a series. NaN matches no alert on the age of
+    /// the last answer; a lag of 0 leaves sums over all logs usable.
     pub fn deregister(&self, url: &str) {
         let Some((_, log)) = self.logs.remove(url) else {
             return;
@@ -299,7 +299,7 @@ impl LogTracker {
         // A log that moved is watched under the same name at its new address.
         if !self.logs.iter().any(|other| other.name == log.name) {
             last_success_gauge(&log.name).set(f64::NAN);
-            lag_gauge(&log.name).set(f64::NAN);
+            lag_gauge(&log.name).set(0.0);
         }
     }
 
@@ -787,9 +787,11 @@ mod tests {
             tracker.deregister("https://a");
             assert_eq!(gauge(LAST_SUCCESS, "A"), 0.0);
 
+            tracker.update("https://a2", 3, 10);
+            assert_eq!(gauge(LAG, "A"), 7.0);
             tracker.deregister("https://a2");
             assert!(gauge(LAST_SUCCESS, "A").is_nan());
-            assert!(gauge(LAG, "A").is_nan());
+            assert_eq!(gauge(LAG, "A"), 0.0);
             assert_eq!(gauge(LAST_SUCCESS, "B"), 0.0);
         });
     }

@@ -47,7 +47,7 @@ docker run --rm --user 0 -v <volume>:/data ghcr.io/reloading01/certstream-server
 
 - `/health/deep` can answer `degraded`, and 503 when more than half of the logs fail, which also fails the Docker health check. A log that was never read, or not for 15 minutes, counts as unhealthy. Use `/health` for liveness probes.
 - Logs that did not answer at startup were left out before. They are now watched and listed, so new unhealthy entries in `/api/logs` may be old problems.
-- `certstream_ws_connections_domains` no longer includes version 2 clients. When a log is no longer watched, its lag gauge becomes NaN instead of freezing, so `sum(certstream_ct_log_lag_entries)` needs a `>= 0` filter.
+- `certstream_ws_connections_domains` no longer includes version 2 clients. When a log is no longer watched, its lag gauge drops to 0 instead of freezing at the last value.
 - The server warns at startup if `ct_log.user_agent` is not set. Some logs limit requests by User-Agent and every default install shares one; GoDaddy answered 429 to 23 of 25 requests with the default name. Set a name and contact of your own.
 
 **NATS**
