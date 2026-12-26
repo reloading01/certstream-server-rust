@@ -395,7 +395,7 @@ impl FetchError {
     /// Whether the log answers but not with this much in one response.
     pub(crate) fn asked_too_much(&self) -> bool {
         match self {
-            Self::Request(_) => false,
+            Self::Request(e) => e.is_timeout() && !e.is_connect(),
             Self::TooLarge(_) => true,
         }
     }

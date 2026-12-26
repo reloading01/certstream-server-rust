@@ -53,6 +53,11 @@ impl Reply {
         self.headers.push((name, value.into()));
         self
     }
+
+    fn after(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
+    }
 }
 
 /// Answers a request, given the seconds since the log started and its path.
@@ -458,6 +463,22 @@ async fn an_error_page_that_parses_is_not_a_head() {
     .await;
     let watch = Watch::start(Kind::Rfc6962, &log, None, CtLogConfig::default());
     watch.reaches(500, 10).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_range_too_slow_for_the_timeout_is_asked_for_in_smaller_parts() {
+    let log = FakeLog::start(|host| {
+        move |_, path: &str| match path {
+            "/ct/v1/get-sth" => Kind::Rfc6962.head(&host, 4096),
+            _ => {
+                let (count, reply) = entries(path, "AAAA");
+                reply.after(Duration::from_millis(100) * count as u32)
+            }
+        }
+    })
+    .await;
+    let watch = Watch::start(Kind::Rfc6962, &log, Some(0), CtLogConfig::default());
+    watch.reaches(4096, 1200).await;
 }
 
 #[tokio::test(start_paused = true)]
