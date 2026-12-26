@@ -23,6 +23,9 @@ Environment=CERTSTREAM_CT_LOG_STATE_FILE=/var/lib/certstream/state.json
 # or use an environment file:
 EnvironmentFile=-/etc/default/certstream-server-rust
 
+# Client connections are capped at 7/8 of this. The default of 1024 leaves 896.
+LimitNOFILE=65536
+
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
