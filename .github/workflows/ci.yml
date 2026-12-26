@@ -68,7 +68,8 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: stable
+          # Pinned: a new release brings new lints, and publishing waits for this.
+          toolchain: 1.100.0
           components: clippy, rustfmt
 
       - name: Format
