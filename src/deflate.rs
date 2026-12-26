@@ -9,16 +9,18 @@
 //! received, which is the only thing its decompressor's window has to agree
 //! with.
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use flate2::{Compress, Compression, FlushCompress};
+use futures::FutureExt;
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
-use tracing::{debug, info};
+use tracing::{debug, error, info};
 
 use crate::lag_policy::UpstreamGap;
 use crate::models::PreSerializedMessage;
@@ -234,39 +236,52 @@ impl DeflateHub {
         let mut rx = self.source.subscribe();
         tokio::spawn(async move {
             debug!("deflate dispatcher started");
-            let mut encoder = Encoder::new();
-            loop {
-                let msg = match rx.recv().await {
-                    Ok(msg) => msg,
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        metrics::counter!("certstream_deflate_dispatch_lagged").increment(n);
-                        self.upstream_gap.fetch_add(n, Ordering::Relaxed);
-                        encoder.reset_next();
-                        continue;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                };
-
-                // Checked again under the lock so a subscriber arriving now
-                // either sees the dispatcher running or starts a new one.
-                if self.out.receiver_count() == 0 {
-                    let mut dispatching = self.dispatching.lock();
-                    if self.out.receiver_count() == 0 {
-                        *dispatching = false;
-                        break;
-                    }
-                }
-
-                if encoder.reset_at.elapsed() >= JOIN_RESET_EVERY
-                    && self.joined.swap(false, Ordering::Acquire)
-                {
-                    encoder.reset_next();
-                }
-                let active = std::array::from_fn(|i| self.seats[i].load(Ordering::Relaxed) > 0);
-                let _ = self.out.send(Arc::new(encoder.encode(&msg, active)));
+            // `dispatching` stays true across a panic, as in the filter hub.
+            while AssertUnwindSafe(self.dispatch(&mut rx))
+                .catch_unwind()
+                .await
+                .is_err()
+            {
+                metrics::counter!("certstream_worker_panics").increment(1);
+                self.upstream_gap.fetch_add(1, Ordering::Relaxed);
+                error!("deflate dispatcher panicked, continuing with the next message");
             }
             info!("deflate dispatcher stopped");
         });
+    }
+
+    async fn dispatch(&self, rx: &mut broadcast::Receiver<Arc<PreSerializedMessage>>) {
+        let mut encoder = Encoder::new();
+        loop {
+            let msg = match rx.recv().await {
+                Ok(msg) => msg,
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    metrics::counter!("certstream_deflate_dispatch_lagged").increment(n);
+                    self.upstream_gap.fetch_add(n, Ordering::Relaxed);
+                    encoder.reset_next();
+                    continue;
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
+
+            // Checked again under the lock so a subscriber arriving now
+            // either sees the dispatcher running or starts a new one.
+            if self.out.receiver_count() == 0 {
+                let mut dispatching = self.dispatching.lock();
+                if self.out.receiver_count() == 0 {
+                    *dispatching = false;
+                    break;
+                }
+            }
+
+            if encoder.reset_at.elapsed() >= JOIN_RESET_EVERY
+                && self.joined.swap(false, Ordering::Acquire)
+            {
+                encoder.reset_next();
+            }
+            let active = std::array::from_fn(|i| self.seats[i].load(Ordering::Relaxed) > 0);
+            let _ = self.out.send(Arc::new(encoder.encode(&msg, active)));
+        }
     }
 }
 
