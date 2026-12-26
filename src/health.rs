@@ -144,7 +144,7 @@ pub async fn example_json() -> Json<CertificateMessage> {
                 sha256: "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00".to_string(),
                 signature_algorithm: Cow::Borrowed("sha256, rsa"),
                 is_ca: true,
-                as_der: Some("BASE64_ENCODED_CA_DER".to_string()),
+                as_der: None,
                 extensions: chain_extensions,
             })]),
             cert_index: 123456789,
