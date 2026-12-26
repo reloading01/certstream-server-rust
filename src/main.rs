@@ -533,14 +533,22 @@ async fn main() {
     let addr = SocketAddr::from((host, port));
     info!(address = %addr, "starting server");
 
-    if has_tls {
-        run_tls_server(addr, app, &tls_cert, &tls_key, shutdown_token.clone()).await;
+    let served = if has_tls && let Some((cert, key)) = tls_cert.zip(tls_key) {
+        run_tls_server(addr, app, cert, key, shutdown_token.clone()).await
     } else {
-        run_plain_server(addr, app, shutdown_token.clone()).await;
+        run_plain_server(addr, app, shutdown_token.clone()).await
+    };
+    if let Err(e) = &served {
+        error!(error = %e, "server failed");
+        eprintln!("Server failed: {e}");
+        shutdown_token.cancel();
     }
 
     info!("flushing state before exit...");
     state_manager.save_if_dirty().await;
+    if served.is_err() {
+        std::process::exit(1);
+    }
     info!("server stopped");
 }
 
@@ -1603,88 +1611,51 @@ fn build_router(protocols: &config::ProtocolConfig, config: &Config, deps: Route
 async fn run_tls_server(
     addr: SocketAddr,
     app: Router,
-    tls_cert: &Option<String>,
-    tls_key: &Option<String>,
+    cert: String,
+    key: String,
     shutdown_token: CancellationToken,
-) {
-    let cert_path = match tls_cert.as_ref() {
-        Some(p) => p,
-        None => {
-            error!("TLS mode requested but tls_cert is missing");
-            shutdown_token.cancel();
-            return;
-        }
-    };
-    let key_path = match tls_key.as_ref() {
-        Some(p) => p,
-        None => {
-            error!("TLS mode requested but tls_key is missing");
-            shutdown_token.cancel();
-            return;
-        }
-    };
-
-    let tls_config =
-        match axum_server::tls_rustls::RustlsConfig::from_pem_file(cert_path, key_path).await {
-            Ok(c) => c,
-            Err(e) => {
-                error!(cert = %cert_path, key = %key_path, error = %e, "failed to load TLS config");
-                shutdown_token.cancel();
-                return;
-            }
-        };
+) -> std::io::Result<()> {
+    let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
+        .await
+        .map_err(|e| std::io::Error::other(format!("cannot load TLS files {cert} and {key}: {e}")))?;
 
     tokio::spawn(tls::reload_when_files_change(
         tls_config.clone(),
-        cert_path.clone(),
-        key_path.clone(),
+        cert,
+        key,
         Duration::from_secs(60),
         shutdown_token.clone(),
     ));
 
     let handle = axum_server::Handle::new();
     let shutdown_handle = handle.clone();
-    let cancel_for_signal = shutdown_token.clone();
     tokio::spawn(async move {
-        cancel_for_signal.cancelled().await;
+        shutdown_token.cancelled().await;
         info!("shutting down TLS server");
         shutdown_handle.graceful_shutdown(Some(Duration::from_secs(30)));
     });
 
-    if let Err(e) = axum_server::bind_rustls(addr, tls_config)
+    axum_server::bind_rustls(addr, tls_config)
         .handle(handle)
         .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await
-    {
-        error!(error = %e, "TLS server exited with error");
-        shutdown_token.cancel();
-    }
 }
 
-async fn run_plain_server(addr: SocketAddr, app: Router, shutdown_token: CancellationToken) {
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            error!(address = %addr, error = %e, "failed to bind listener");
-            shutdown_token.cancel();
-            return;
-        }
-    };
-
-    let cancel_for_graceful = shutdown_token.clone();
-    if let Err(e) = axum::serve(
+async fn run_plain_server(
+    addr: SocketAddr,
+    app: Router,
+    shutdown_token: CancellationToken,
+) -> std::io::Result<()> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        cancel_for_graceful.cancelled().await;
+        shutdown_token.cancelled().await;
         info!("shutting down HTTP server");
     })
     .await
-    {
-        error!(error = %e, "HTTP server exited with error");
-        shutdown_token.cancel();
-    }
 }
 
 async fn handler_404() -> impl IntoResponse {

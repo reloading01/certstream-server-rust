@@ -50,6 +50,7 @@ fn bad_tls_cert_path_no_panic() {
     let _ = std::fs::remove_dir_all(&dir);
 
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr:\n{stderr}");
     assert!(
         !stderr.contains("panicked at"),
         "bad TLS path must not panic. stderr:\n{stderr}"
@@ -59,6 +60,27 @@ fn bad_tls_cert_path_no_panic() {
         stderr.to_lowercase().contains("tls") || stderr.contains("/this/does/not/exist"),
         "expected TLS error in stderr, got:\n{stderr}"
     );
+}
+
+/// The files exist, so only loading them shows that they hold no certificate.
+#[test]
+fn an_unusable_tls_certificate_fails_the_start() {
+    let dir = empty_dir("broken-tls");
+    let pem = dir.join("broken.pem");
+    std::fs::write(&pem, "not a certificate").unwrap();
+
+    let out = server(&dir)
+        .env("CERTSTREAM_PORT", "1") // never bound
+        .env("CERTSTREAM_TLS_CERT", &pem)
+        .env("CERTSTREAM_TLS_KEY", &pem)
+        .arg("--dry-run")
+        .output()
+        .expect("spawn");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr:\n{stderr}");
+    assert!(stderr.contains("broken.pem"), "stderr:\n{stderr}");
 }
 
 /// Bind to a port that's already taken → log + graceful exit.
@@ -83,9 +105,9 @@ fn occupied_port_no_panic() {
     // panics, we'd see "panicked at" in stderr; either way the process
     // terminates. If it hangs (regression), we kill it after 5 s.
     let start = std::time::Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait().expect("try_wait") {
-            Some(_status) => break,
+            Some(status) => break status,
             None => {
                 if start.elapsed() > Duration::from_secs(5) {
                     let _ = child.kill();
@@ -94,7 +116,7 @@ fn occupied_port_no_panic() {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
-    }
+    };
 
     drop(listener);
     let _ = std::fs::remove_dir_all(&dir);
@@ -109,6 +131,7 @@ fn occupied_port_no_panic() {
         !stderr.contains("panicked at"),
         "bind failure must not panic. stderr:\n{stderr}"
     );
+    assert_eq!(status.code(), Some(1), "stderr:\n{stderr}");
 }
 
 /// A signal that arrives while the catalogs do not answer. Every request goes
