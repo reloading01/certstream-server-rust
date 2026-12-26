@@ -1,5 +1,77 @@
 # Release Notes
 
+## v1.8.0: failures that used to stay silent are now visible
+
+**Release date:** TBD
+
+**What changed:** several parts of the server could stop working while the logs, metrics and `/health/deep` still looked fine. One certificate with a non-ASCII name silenced every `?domain=` subscriber until restart. A config file the server could not read was replaced by defaults without auth. A log that stopped answering kept reporting lag 0 and healthy. These are fixed, and two new metrics show when each log was last read and how many certificates it delivered.
+
+**Affected:** every install. A server that untrusted clients can reach should upgrade for the WebSocket memory fix alone: one connection could make it hold 64 MiB.
+
+**Upgrade:** recommended. Read the upgrade steps first, the server now refuses to start on settings that 1.7.7 ignored, and the container no longer runs as root.
+
+### Upgrading from 1.7.7
+
+A valid config file and the state file work unchanged. Check these before you switch.
+
+**Configuration**
+
+- Run `certstream-server-rust --validate-config` with the new binary and the service's environment. These now stop startup instead of being ignored: a config file that is broken or unreadable, an environment value that does not parse, auth without a usable token, half a TLS pair, an unknown log level (`warning`; the name is `warn`), and zero or NaN where the server needs a number. Unknown YAML keys, `CERTSTREAM_*` variables and arguments only log a warning.
+- The systemd unit runs as a dynamic user, so `/etc/certstream/config.yaml` has to be readable by others. A deb upgrade leaves `/etc/default/certstream-server-rust` at mode 644; if it holds a token, run `sudo chmod 640` on it.
+- `1`, `yes` and `on` count as true. They were ignored before, so a forgotten `CERTSTREAM_SSE_ENABLED=1` turns SSE on.
+- `CERTSTREAM_HOST=localhost` listens on 127.0.0.1 only. It used to listen on every interface.
+- An empty variable counts as unset, except `CERTSTREAM_CT_LOG_FORCE_HTTP1_OPERATORS` and `CERTSTREAM_CT_LOG_OPERATOR_RATE_LIMITS`, which it empties. To turn the state file off, set `ct_log.state_file: null` in the YAML file.
+- Hot reload keeps environment overrides, can turn auth and rate limits on, and ignores an invalid file. A separate `hot_reload.watch_path` file is applied at startup too, and startup fails if it is missing or invalid.
+- The process exits with 1 when the port is taken or a TLS file is broken. It was 0.
+
+**Docker**
+
+- The container runs as user 65534 in `/app`. A state volume or directory written by an earlier image belongs to root: the server resumes from it but cannot save, and logs `failed to write temp state file ... Permission denied`. Hand it over once:
+
+```bash
+docker run --rm --user 0 -v <volume>:/data ghcr.io/reloading01/certstream-server-rust:1.8.0 chown -R 65534:65534 /data
+```
+
+- That user must also be able to read a mounted TLS key. `--user 0 -w /` restores the old behaviour.
+- Configs mounted at `/app/config.yaml`, `/config.yaml` and `/etc/certstream/config.yaml` are all read. The first one was ignored before.
+- docker-compose.yml no longer overrides `config.yaml`, so SSE is off unless you enable it, and `HOST` is not used. A port set in the YAML file has to be given as `PORT` too. Grafana and Prometheus listen on 127.0.0.1; if `.env` has an address in `PROMETHEUS_PORT` or `GRAFANA_PORT`, keep only the port.
+- Compose keeps state on a named volume. Copy `/certstream_state.json` out of the old container before replacing it, or the logs start near their heads.
+
+**Clients**
+
+- A WebSocket client that misses 1000 messages within a minute gets close code 1008, `too many messages missed`; the connection used to end without one. This now covers compressed connections. A stopping server sends 1001. A client message over 64 KiB closes the connection with 1009.
+- One public address can open 32 different filters, more get a 400. Per-IP limits count an IPv6 /64 as one client. With `trusted_proxies` set, the account limit headers are accepted only from those proxies.
+- `signature_algorithm` names the real hash of RSA-PSS certificates, which were all shown as SHA-256.
+
+**Monitoring**
+
+- `/health/deep` can answer `degraded`, and 503 when more than half of the logs fail, which also fails the Docker health check. A log that was never read, or not for 15 minutes, counts as unhealthy. Use `/health` for liveness probes.
+- Logs that did not answer at startup were left out before. They are now watched and listed, so new unhealthy entries in `/api/logs` may be old problems.
+- `certstream_ws_connections_domains` no longer includes version 2 clients. When a log is no longer watched, its lag gauge becomes NaN instead of freezing, so `sum(certstream_ct_log_lag_entries)` needs a `>= 0` filter.
+- The server warns at startup if `ct_log.user_agent` is not set. Some logs limit requests by User-Agent and every default install shares one; GoDaddy answered 429 to 23 of 25 requests with the default name. Set a name and contact of your own.
+
+**NATS**
+
+- `subject_prefix` is now used; records went to `certstream.>` whatever it said. An existing stream that captures only `certstream.>` keeps receiving them there, with a warning that says how to move. The server does not start when the stream captures neither. That includes setups that route the subjects with server-side `mappings`.
+- A full stream no longer stops ingest under `on_full: block`. Records that do not fit are lost from JetStream, reported in an error line and counted in `certstream_nats_dropped_total`. `block` still waits for a broker that does not answer.
+- With the default `limits` retention the stream fills even when consumers keep up, because acknowledging a record frees no space. `nats.retention: interest` avoids that.
+
+### New settings and metrics
+
+| Name | Default | |
+| --- | --- | --- |
+| `nats.retention` (`CERTSTREAM_NATS_RETENTION`) | `limits` | `interest` deletes a record once every consumer has acknowledged it. Without a consumer nothing is kept. Used when the server creates the stream |
+| `resume_seconds` (`CERTSTREAM_RESUME_SECONDS`) | `0` (off) | A client that reconnects to `/?since=<seen>` receives what it missed, up to 64 MiB. If something is missing it gets a `gap` message |
+| `certstream_ct_log_last_success_timestamp_seconds` | | Unix time of the last answer, per log. 0 if there was none |
+| `certstream_certificates_processed_total` | | New certificates per log, counted without subscribers too |
+| `certstream_ws_connections_v2` | | Clients on the version 2 stream |
+
+Alert on a log that stopped answering with `time() - certstream_ct_log_last_success_timestamp_seconds > 900` for 15 minutes. The Grafana dashboard uses the new metrics.
+
+```bash
+docker pull ghcr.io/reloading01/certstream-server-rust:1.8.0
+```
+
 ## v1.7.7: a 256-page log no longer gets stuck on 32-entry requests
 
 **Release date:** November 25, 2026
