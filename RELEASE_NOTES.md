@@ -42,7 +42,7 @@ docker compose cp certstream-server-rust:/certstream_state.json state.json
 ```
 
 ```bash
-docker compose up --no-start && docker compose cp state.json certstream-server-rust:/var/lib/certstream/
+docker compose up --build --no-start && docker compose cp state.json certstream-server-rust:/var/lib/certstream/ && docker compose up -d
 ```
 
 
@@ -51,10 +51,15 @@ docker compose up --no-start && docker compose cp state.json certstream-server-r
 - A message over 31 KB that hardly compresses, such as a certificate with a hundred random names, could lose its last bytes and break the stream of every compressing client of that format at once. They were cut off with close code 1002, `decompression failed`. This was possible since v1.7.0.
 - A WebSocket client that misses 1000 messages within a minute gets close code 1008, `too many messages missed`; the connection used to end without one. This now covers compressed connections. A stopping server sends 1001. A client message over 64 KiB closes the connection with 1009.
 - One public address can open 32 different filters. More get a 400, as does a filter term longer than a domain name can be (253 characters). Per-IP limits count an IPv6 /64 as one client. With `trusted_proxies` set, the account limit headers are accepted only from those proxies.
+- A filter also matches names outside ASCII, in either spelling, and `*.example.com` counts as `example.com`.
+- A connection that sends no request for 30 seconds, stays idle for 180 or takes nothing of a response for 60 is closed. Streams stay open however quiet they are. On Linux, connections are capped at 7/8 of the open file limit, and an HTTP/2 connection carries at most 32 requests at once.
+- `/latest.json`, `/full-stream/` and `/domains-only/` answer as on the original server.
 - `signature_algorithm` names the real hash of RSA-PSS certificates, which were all shown as SHA-256.
 
 **Watching the logs**
 
+- A `custom_logs` entry for a log that the catalog lists too is read instead of the catalog's. It used to stop the start, or be read twice when it had no `expected_log_id`.
+- `poll_interval_ms` below 100 is raised to 100.
 - `checkpoint_signature_mode: enforce` also rejects a checkpoint without any signature. Removing the signature used to get past it.
 
 **Backfill**
@@ -72,6 +77,7 @@ docker compose up --no-start && docker compose cp state.json certstream-server-r
 
 - `subject_prefix` is now used; records went to `certstream.>` whatever it said. An existing stream that captures only `certstream.>` keeps receiving them there, with a warning that says how to move. The server does not start when the stream captures neither. That includes setups that route the subjects with server-side `mappings`.
 - A full stream no longer stops ingest under `on_full: block`. Records that do not fit are lost from JetStream, reported in an error line and counted in `certstream_nats_dropped_total`. `block` still waits for a broker that does not answer.
+- The connection supports no user, password or token. Keep the broker on a private network.
 - With the default `limits` retention the stream fills even when consumers keep up, because acknowledging a record frees no space. `nats.retention: interest` avoids that.
 
 ### New settings and metrics
@@ -83,6 +89,10 @@ docker compose up --no-start && docker compose cp state.json certstream-server-r
 | `certstream_ct_log_last_success_timestamp_seconds` | | Unix time of the last answer, per log. 0 if there was none |
 | `certstream_certificates_processed_total` | | New certificates per log, counted without subscribers too |
 | `certstream_ws_connections_v2` | | Clients on the version 2 stream |
+| `certstream_ws_resume_buffer_bytes` | | Memory held for `/?since=` |
+| `certstream_sockets_rejected` | | Connections closed at the open file cap |
+| `certstream_malformed_san_total` | | Certificates whose names could not be read |
+| `certstream_issuer_fetch_failures` | | Chain certificates a static CT log did not deliver |
 
 Alert on a log that stopped answering with `time() - certstream_ct_log_last_success_timestamp_seconds > 900` for 15 minutes. The Grafana dashboard uses the new metrics.
 

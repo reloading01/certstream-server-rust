@@ -121,7 +121,7 @@ maintainer = "reloading01 <reloading01@users.noreply.github.com>"
 copyright = "2026, reloading01"
 license-file = ["LICENSE", "0"]
 extended-description = """\
-Monitors every Chrome- and Apple-trusted Certificate Transparency log and \
+Monitors every Certificate Transparency log Chrome trusts and \
 streams newly issued TLS certificates over WebSocket and SSE. Speaks both \
 RFC 6962 and the static-ct-api tile protocol from a single binary."""
 depends = "ca-certificates"

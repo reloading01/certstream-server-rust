@@ -55,13 +55,13 @@ docker run -d -p 8080:8080 -v certstream-state:/var/lib/certstream \
 
 The amd64 image needs a CPU with AVX2 and BMI2 (x86-64-v3). On older CPUs and VMs that hide them, use a prebuilt binary, which has no such requirement.
 
-Signed apt and rpm repositories, Docker Compose, and installer options are covered in the [self-hosting docs](https://certstream.dev/docs.html#run-your-own-instance).
+Signed apt and rpm repositories and Docker Compose are covered in the [self-hosting docs](https://certstream.dev/docs.html#run-your-own-instance).
 
 No configuration is required. The server discovers CT logs automatically, serves WebSocket on port `8080`, and persists its position so restarts resume instead of replaying log history.
 
 ## Configuration
 
-All settings are optional. Environment variables override YAML values, and YAML values override built-in defaults. Every variable and YAML key is listed in the [configuration reference](https://certstream.dev/docs.html#environment-variables).
+All settings are optional. Environment variables override YAML values, and YAML values override built-in defaults. Every variable is listed in the [configuration reference](https://certstream.dev/docs.html#environment-variables), every YAML key in [config.example.yaml](config.example.yaml).
 
 | Variable | Default | Description |
 | --- | --- | --- |
