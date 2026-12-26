@@ -2441,7 +2441,12 @@ mod tests {
 
             let entry_without_url = r#"{"operators":[{"name":"Op","logs":[{"log_id":"x"}]}]}"#;
             type Failure<'a> = (&'a str, Box<dyn Fn() + 'a>);
-            let failures: [Failure; 5] = [
+            let mut without_id: serde_json::Value =
+                serde_json::from_str(&FakeNet::list(&[("a", net.url("a")), ("b", net.url("b"))]))
+                    .unwrap();
+            let b = &mut without_id["operators"][0]["logs"][1];
+            b.as_object_mut().unwrap().remove("log_id");
+            let failures: [Failure; 6] = [
                 ("list 500", Box::new(|| net.reply("/usable.json", 500, ""))),
                 (
                     "signature 500",
@@ -2454,6 +2459,10 @@ mod tests {
                 (
                     "list does not parse",
                     Box::new(|| net.sign("usable", entry_without_url.into())),
+                ),
+                (
+                    "an entry has no log ID",
+                    Box::new(|| net.sign("usable", without_id.to_string())),
                 ),
                 (
                     "only the wider list fails",

@@ -542,7 +542,8 @@ impl LogExclusions {
 pub struct DiscoveredLogs {
     pub logs: Vec<CtLog>,
     /// Every catalog that should be authoritative was fetched, verified and
-    /// parsed. Only then does a log missing from `logs` mean it was delisted.
+    /// parsed, down to a log ID for each entry. Only then does a log missing
+    /// from `logs` mean it was delisted.
     pub complete: bool,
 }
 
@@ -620,6 +621,8 @@ pub async fn fetch_log_list(
                     "reason" => "missing_log_id"
                 )
                 .increment(1);
+                warn!(catalog_source = cat.name(), log = %log.description, "catalog entry has no log ID; skipping it");
+                complete &= !expected;
                 continue;
             };
             let authorised = merged.get(&id).is_some_and(|(_, auth)| *auth);
