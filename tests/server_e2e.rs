@@ -10,6 +10,8 @@ use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Query, State};
@@ -338,9 +340,7 @@ async fn a_stopping_server_sends_every_websocket_client_a_close() {
         clients.push(client);
     }
 
-    let pid = server.child.0.id().to_string();
-    let killed = Command::new("kill").args(["-TERM", &pid]).status();
-    assert!(killed.unwrap().success());
+    signal("-TERM", server.child.0.id());
 
     let going_away = 1001u16.to_be_bytes();
     let mut closed = 0;
@@ -355,16 +355,20 @@ async fn a_stopping_server_sends_every_websocket_client_a_close() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An RFC 6962 log of `size` entries on localhost.
+/// An RFC 6962 log of `size` entries on localhost. Requests from `hangs_at` on
+/// get no answer.
 #[derive(Clone)]
 struct FakeLog {
     url: String,
     entry: Value,
     size: u64,
+    hangs_at: u64,
+    /// One past the last index asked for.
+    asked: Arc<AtomicU64>,
 }
 
 impl FakeLog {
-    async fn start(size: u64) -> Self {
+    async fn start(size: u64, hangs_at: u64) -> Self {
         let cert = rcgen::generate_simple_self_signed(vec!["a.example".into()]).unwrap();
         let der = cert.cert.der();
         let mut leaf = vec![0, 0];
@@ -379,6 +383,8 @@ impl FakeLog {
             url: format!("http://{}", listener.local_addr().unwrap()),
             entry: json!({"leaf_input": STANDARD.encode(leaf), "extra_data": "AAAA"}),
             size,
+            hangs_at,
+            asked: Arc::default(),
         };
         let app = Router::new()
             .route("/ct/v1/get-sth", get(Self::sth))
@@ -397,7 +403,22 @@ impl FakeLog {
         Query(range): Query<HashMap<String, u64>>,
     ) -> Json<Value> {
         let (start, end) = (range["start"], range["end"]);
+        log.asked.fetch_max(end + 1, Ordering::SeqCst);
+        if start >= log.hangs_at {
+            std::future::pending::<()>().await;
+        }
         Json(json!({"entries": vec![&log.entry; (end + 1 - start) as usize]}))
+    }
+
+    async fn is_asked_past(&self, index: u64) {
+        let start = Instant::now();
+        while self.asked.load(Ordering::SeqCst) <= index {
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "never asked past {index}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// The server binary, reading only this log. The CT log lists are behind a
@@ -438,11 +459,17 @@ fn indexes(stdout: &[u8]) -> Vec<u64> {
     text.lines().map(index).collect()
 }
 
+#[cfg(unix)]
+fn signal(name: &str, pid: u32) {
+    let sent = Command::new("kill").args([name, &pid.to_string()]).status();
+    assert!(sent.unwrap().success());
+}
+
 /// The log lines go to stderr, where they cannot end up between two records.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_backfill_writes_only_records_to_stdout() {
     let dir = empty_dir("backfill-stdout");
-    let log = FakeLog::start(30).await;
+    let log = FakeLog::start(30, u64::MAX).await;
     let backfill = log.backfill(&dir, 29);
     let output = tokio::task::spawn_blocking(|| backfill.wait_with_output().unwrap());
     let output = output.await.unwrap();
@@ -450,5 +477,27 @@ async fn a_backfill_writes_only_records_to_stdout() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("backfill starting"), "{stderr}");
     assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(unix)]
+async fn a_stopped_backfill_keeps_what_it_read() {
+    let dir = empty_dir("backfill-stop");
+    let log = FakeLog::start(100, 20).await;
+    let backfill = log.backfill(&dir, 49);
+    let pid = backfill.id();
+    let output = tokio::task::spawn_blocking(|| backfill.wait_with_output().unwrap());
+    log.is_asked_past(20).await;
+    signal("-TERM", pid);
+    let Ok(output) = tokio::time::timeout(Duration::from_secs(10), output).await else {
+        signal("-KILL", pid);
+        panic!("still running 10 s after SIGTERM");
+    };
+    let output = output.unwrap();
+    assert_eq!(indexes(&output.stdout), Vec::from_iter(0..20));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("missing entries: 20-49"), "{stderr}");
+    assert_eq!(output.status.code(), Some(1));
     let _ = std::fs::remove_dir_all(&dir);
 }

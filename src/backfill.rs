@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::io::{AsyncWriteExt, BufWriter};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::config::{CtLogConfig, TreeSizeSource};
@@ -88,6 +89,7 @@ pub async fn run(
     log: CtLog,
     config: &CtLogConfig,
     client: &reqwest::Client,
+    cancel: &CancellationToken,
 ) -> Result<BackfillReport, String> {
     if req.end < req.start {
         return Err(format!(
@@ -126,6 +128,7 @@ pub async fn run(
         client,
         config,
         pace,
+        cancel,
     };
 
     info!(
@@ -150,7 +153,7 @@ pub async fn run(
             None
         }
     };
-    tokio::time::sleep(pace).await;
+    fetcher.pause(pace).await;
 
     let asked_end = req.end;
     let head = tree_size.unwrap_or(u64::MAX);
@@ -247,9 +250,15 @@ struct Fetcher<'a> {
     client: &'a reqwest::Client,
     config: &'a CtLogConfig,
     pace: Duration,
+    /// Cuts every request and wait short. What was read by then is still written.
+    cancel: &'a CancellationToken,
 }
 
 impl Fetcher<'_> {
+    async fn pause(&self, wait: Duration) {
+        let _ = tokio::time::timeout(wait, self.cancel.cancelled()).await;
+    }
+
     /// GET `url` and `parse` its body, trying again as `ct_log.retry_*` says. A
     /// body `parse` rejects is a failed attempt too: proxies answer 200 with HTML.
     async fn get<T>(
@@ -261,14 +270,17 @@ impl Fetcher<'_> {
         let max_delay = Duration::from_millis(self.config.retry_max_delay_ms);
         let mut attempts_left = self.config.retry_max_attempts.max(1);
         loop {
-            let body = self.body(url).await;
+            let body = tokio::select! {
+                body = self.body(url) => body,
+                _ = self.cancel.cancelled() => Err("interrupted".to_string().into()),
+            };
             let parsed = body.and_then(|body| Ok(parse(body)?));
             attempts_left -= 1;
             match parsed {
-                Err(failure) if attempts_left > 0 => {
+                Err(failure) if attempts_left > 0 && !self.cancel.is_cancelled() => {
                     debug!(url = %url, error = %failure.reason, "request failed; trying again");
                     let wait = delay.max(failure.retry_after).max(self.pace);
-                    tokio::time::sleep(wait).await;
+                    self.pause(wait).await;
                     delay = (delay * 2).min(max_delay);
                 }
                 done => return done,
@@ -354,7 +366,7 @@ async fn backfill_rfc6962(
     let mut batch = fetcher.config.batch_size.max(1);
     let mut index = req.start;
 
-    while index <= req.end {
+    while index <= req.end && !fetcher.cancel.is_cancelled() {
         let last = index.saturating_add(batch - 1).min(req.end);
         let url = format!("{base_url}/ct/v1/get-entries?start={index}&end={last}");
 
@@ -369,10 +381,11 @@ async fn backfill_rfc6962(
                 break;
             }
             Ok(entries) => entries,
+            Err(_) if fetcher.cancel.is_cancelled() => break,
             Err(e) if e.asked_too_much && last > index => {
                 batch = (last - index).div_ceil(2);
                 debug!(url = %url, error = %e.reason, batch, "asking for fewer entries at once");
-                tokio::time::sleep(fetcher.pace).await;
+                fetcher.pause(fetcher.pace).await;
                 continue;
             }
             Err(e) => {
@@ -380,7 +393,7 @@ async fn backfill_rfc6962(
                 report.fetch_failures += 1;
                 report.miss(index, last);
                 index = last.saturating_add(1);
-                tokio::time::sleep(fetcher.pace).await;
+                fetcher.pause(fetcher.pace).await;
                 continue;
             }
         };
@@ -419,7 +432,7 @@ async fn backfill_rfc6962(
         }
 
         index += entries.len() as u64;
-        tokio::time::sleep(fetcher.pace).await;
+        fetcher.pause(fetcher.pace).await;
     }
     if index <= req.end {
         report.miss(index, req.end);
@@ -440,7 +453,7 @@ async fn backfill_static_ct(
     let mut tile_index = req.start / TILE_WIDTH;
     let last_tile = req.end / TILE_WIDTH;
 
-    while tile_index <= last_tile {
+    while tile_index <= last_tile && !fetcher.cancel.is_cancelled() {
         let url = tile_url(base_url, 0, tile_index, 0);
         let tile_start = tile_index * TILE_WIDTH;
         let first = req.start.max(tile_start);
@@ -471,12 +484,13 @@ async fn backfill_static_ct(
         }
         let leaves = match fetched {
             Ok(leaves) => leaves,
+            Err(_) if fetcher.cancel.is_cancelled() => break,
             Err(e) => {
                 warn!(url = %url, error = %e.reason, "tile fetch failed; skipping tile");
                 report.fetch_failures += 1;
                 report.miss(first, last);
                 tile_index += 1;
-                tokio::time::sleep(fetcher.pace).await;
+                fetcher.pause(fetcher.pace).await;
                 continue;
             }
         };
@@ -518,7 +532,10 @@ async fn backfill_static_ct(
         }
 
         tile_index += 1;
-        tokio::time::sleep(fetcher.pace).await;
+        fetcher.pause(fetcher.pace).await;
+    }
+    if tile_index <= last_tile {
+        report.miss(req.start.max(tile_index * TILE_WIDTH), req.end);
     }
     Ok(())
 }
@@ -599,6 +616,7 @@ mod tests {
             target,
             &CtLogConfig::default(),
             &reqwest::Client::new(),
+            &CancellationToken::new(),
         )
         .await
         else {
@@ -716,6 +734,15 @@ mod tests {
         (start, end): (u64, u64),
         config: &CtLogConfig,
     ) -> (Result<BackfillReport, String>, Vec<u64>) {
+        replay_until(log, (start, end), config, &CancellationToken::new()).await
+    }
+
+    async fn replay_until(
+        log: CtLog,
+        (start, end): (u64, u64),
+        config: &CtLogConfig,
+        cancel: &CancellationToken,
+    ) -> (Result<BackfillReport, String>, Vec<u64>) {
         static FILES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = FILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let name = format!("certstream-backfill-{}-{n}.jsonl", std::process::id());
@@ -725,7 +752,7 @@ mod tests {
             end,
             out: Some(out.clone()),
         };
-        let report = run(request, log, config, &reqwest::Client::new()).await;
+        let report = run(request, log, config, &reqwest::Client::new(), cancel).await;
         let lines = std::fs::read_to_string(&out).unwrap();
         std::fs::remove_file(&out).unwrap();
         let indexes = lines
@@ -915,5 +942,43 @@ mod tests {
         let (report, written) = replay(static_log(&server.url), (10, 767), &quick()).await;
         assert_eq!(written, Vec::from_iter((10..256).chain(512..768)));
         assert_eq!(report.unwrap().missing, [(256, 511)]);
+    }
+
+    /// The log fails the request that is under way when the job is stopped, and
+    /// the wait before the next attempt would be a minute.
+    #[tokio::test]
+    async fn a_stopped_job_reports_the_rest_as_missing() {
+        let config = CtLogConfig {
+            retry_initial_delay_ms: 60_000,
+            retry_max_delay_ms: 60_000,
+            ..quick()
+        };
+        for tiled in [false, true] {
+            let cancel = CancellationToken::new();
+            let (der, stop) = (cert(), cancel.clone());
+            let server = FakeLog::start(move |path, _| match path {
+                "/checkpoint" | "/ct/v1/get-sth" if !tiled => sth(1000),
+                "/checkpoint" => checkpoint("log.example/a", 1000),
+                "/tile/data/001" | "/ct/v1/get-entries?start=256&end=355" => {
+                    stop.cancel();
+                    (503, vec![])
+                }
+                _ if tiled => tile(&der, 256),
+                _ => entries(path, &der, 1000),
+            })
+            .await;
+            let (log, start) = if tiled {
+                let mut log = static_log(&server.url);
+                log.log_origin = Some("log.example/a".into());
+                (log, 0)
+            } else {
+                (log("rfc", &server.url), 156)
+            };
+            let job = replay_until(log, (start, 999), &config, &cancel);
+            let job = tokio::time::timeout(Duration::from_secs(10), job).await;
+            let (report, written) = job.expect("still running");
+            assert_eq!(written, Vec::from_iter(start..256), "tiled: {tiled}");
+            assert_eq!(report.unwrap().missing, [(256, 999)]);
+        }
     }
 }

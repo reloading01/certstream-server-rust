@@ -260,7 +260,7 @@ async fn main() {
     let filter_hub = filter::FilterHub::new(tx.clone());
 
     if let Some(request) = cli_args.backfill.clone() {
-        run_backfill(request, &config).await;
+        run_backfill(request, &config, &shutdown_token).await;
         return;
     }
 
@@ -1144,7 +1144,11 @@ fn spawn_log_refresh(
 /// Runs the same discovery the server does, so a log can be named the way an
 /// operator knows it, then hands off to the batch reader. It builds no
 /// watchers, opens no channel, and never writes the live state file.
-async fn run_backfill(request: Result<cli::BackfillArgs, String>, config: &Config) {
+async fn run_backfill(
+    request: Result<cli::BackfillArgs, String>,
+    config: &Config,
+    cancel: &CancellationToken,
+) {
     let args = match request {
         Ok(a) => a,
         Err(e) => {
@@ -1166,16 +1170,24 @@ async fn run_backfill(request: Result<cli::BackfillArgs, String>, config: &Confi
         }
     };
 
-    let discovered = fetch_log_list(
+    let catalogs = catalog_registry();
+    let exclusions = ct::LogExclusions::default();
+    let discovery = fetch_log_list(
         &client,
-        &catalog_registry(),
+        &catalogs,
         &config.ct_log.catalog_authority_overrides,
         config.custom_logs.clone(),
         Duration::from_secs(config.ct_log.request_timeout_secs),
         &user_agent,
-        &ct::LogExclusions::default(),
-    )
-    .await;
+        &exclusions,
+    );
+    let discovered = tokio::select! {
+        found = discovery => found,
+        _ = cancel.cancelled() => {
+            eprintln!("backfill stopped before the CT log lists were read");
+            std::process::exit(1);
+        }
+    };
     let mut logs = discovered.logs;
     logs.extend(config.static_logs.iter().cloned().map(ct::CtLog::from));
 
@@ -1200,6 +1212,7 @@ async fn run_backfill(request: Result<cli::BackfillArgs, String>, config: &Confi
         target,
         &config.ct_log,
         &client,
+        cancel,
     )
     .await;
 
