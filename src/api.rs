@@ -143,6 +143,9 @@ impl CertificateCache {
     }
 
     pub fn push(&self, cert: CachedCert) {
+        if self.capacity == 0 {
+            return;
+        }
         let cert = Arc::new(cert);
 
         // Indexed before it enters the queue, so a lookup never misses a
@@ -624,6 +627,14 @@ mod tests {
         cache.push(make_cert("SECOND", "S1", "SP1"));
         assert!(cache.get_by_hash("FIRST").is_none(), "old cert must not be findable after eviction");
         assert!(cache.get_by_hash("SECOND").is_some(), "new cert must be findable");
+    }
+
+    #[test]
+    fn a_cache_without_capacity_stores_nothing() {
+        let cache = CertificateCache::new(0);
+        cache.push(make_cert("AAAA", "BBBB", "CCCC"));
+        assert_eq!(cache.len(), 0);
+        assert!(cache.get_by_hash("AAAA").is_none());
     }
 
     #[test]
