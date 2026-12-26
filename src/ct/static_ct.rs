@@ -1117,11 +1117,7 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
         "log" => log_name.clone(),
         "source_id" => source_id.clone()
     );
-    let counter_messages = metrics::counter!(
-        "certstream_messages_sent",
-        "log" => log_name.clone(),
-        "source_id" => source_id.clone()
-    );
+    let counters = super::LogCounters::new(&log_name, &source_id);
     let counter_checkpoint_errors = metrics::counter!(
         "certstream_static_ct_checkpoint_errors",
         "log" => log_name.clone(),
@@ -1767,7 +1763,7 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                         continue;
                     }
                     counter_entries_parsed.increment(1);
-                    crate::ct::broadcast_names(&entry, &tx, &stats, &counter_messages);
+                    crate::ct::broadcast_names(&entry, &tx, &stats, &counters);
                 }
 
                 current_index = tile_start_index + entries_in_tile;
@@ -1983,7 +1979,7 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
             let job_verification = verification;
             let job_source = Arc::clone(&source);
             let job_issuer_cache = Arc::clone(&issuer_cache);
-            let job_counter_messages = counter_messages.clone();
+            let job_counters = counters.clone();
             let job_counter_parse_failures = counter_parse_failures.clone();
             let job_counter_entries_parsed = counter_entries_parsed.clone();
             let job_counter_leaf_index_mismatch = counter_leaf_index_mismatch.clone();
@@ -2007,7 +2003,7 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                     tx: &job_tx,
                     cache: &job_cache,
                     stats: &job_stats,
-                    messages_counter: &job_counter_messages,
+                    counters: &job_counters,
                     streams: &job_streams,
                     retain_leaf: job_retain_leaf,
                     resume: job_resume.as_deref(),

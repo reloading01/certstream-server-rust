@@ -474,9 +474,30 @@ pub fn build_cached_cert(
     }
 }
 
+/// One log's counters, registered once so the hot loop does not allocate their
+/// labels per certificate.
+#[derive(Clone)]
+pub struct LogCounters {
+    /// New certificates, after deduplication, whether or not anyone listens.
+    processed: metrics::Counter,
+    /// Certificates sent to at least one subscriber.
+    sent: metrics::Counter,
+}
+
+impl LogCounters {
+    pub fn new(log: &str, source_id: &str) -> Self {
+        let counter = |name: &'static str| {
+            let labels = [("log", log.to_string()), ("source_id", source_id.to_string())];
+            metrics::counter!(name, &labels)
+        };
+        Self {
+            processed: counter("certstream_certificates_processed_total"),
+            sent: counter("certstream_messages_sent"),
+        }
+    }
+}
+
 /// Serialize and broadcast a certificate message to all subscribers.
-/// `messages_counter` is registered by the caller, outside the hot loop, so
-/// this does not allocate its labels per certificate.
 ///
 /// Idle-server optimisation: skip the (up to) three-format JSON serialisation
 /// entirely when no WebSocket/SSE subscriber is listening. The cache push and
@@ -513,9 +534,10 @@ pub fn broadcast_names(
     entry: &crate::ct::names_tiles::NamesEntry,
     tx: &broadcast::Sender<Arc<PreSerializedMessage>>,
     stats: &ServerStats,
-    messages_counter: &metrics::Counter,
+    counters: &LogCounters,
 ) {
     stats.certificates_processed.fetch_add(1, Ordering::Relaxed);
+    counters.processed.increment(1);
     if tx.receiver_count() == 0 {
         return;
     }
@@ -547,7 +569,7 @@ pub fn broadcast_names(
     stats.messages_sent.fetch_add(1, Ordering::Relaxed);
     stats.bytes_serialized.fetch_add(size as u64, Ordering::Relaxed);
     metrics::counter!("certstream_bytes_serialized_total").increment(size as u64);
-    messages_counter.increment(1);
+    counters.sent.increment(1);
 }
 
 /// Everything a broadcast needs beyond the message itself. Resolved once per
@@ -556,7 +578,7 @@ pub struct BroadcastTargets<'a> {
     pub tx: &'a broadcast::Sender<Arc<PreSerializedMessage>>,
     pub cache: &'a CertificateCache,
     pub stats: &'a ServerStats,
-    pub messages_counter: &'a metrics::Counter,
+    pub counters: &'a LogCounters,
     pub streams: &'a StreamConfig,
     /// Whether a server-side filter exists and so the payload must keep the
     /// parsed leaf for matching.
@@ -569,20 +591,21 @@ pub fn broadcast_cert(msg: CertificateMessage, cached: CachedCert, to: &Broadcas
         tx,
         cache,
         stats,
-        messages_counter,
+        counters,
         streams,
         retain_leaf,
         resume,
     } = *to;
 
     cache.push(cached);
+    stats.certificates_processed.fetch_add(1, Ordering::Relaxed);
+    counters.processed.increment(1);
 
     // No live subscribers? Skip the serialise round-trip — it can be ~1-3 KB
     // of JSON per cert × tens of thousands per second × three formats. The
     // resume buffer still needs the payload: a disconnected client is exactly
     // the moment there may be no subscriber.
     if tx.receiver_count() == 0 && resume.is_none() {
-        stats.certificates_processed.fetch_add(1, Ordering::Relaxed);
         return;
     }
 
@@ -601,12 +624,11 @@ pub fn broadcast_cert(msg: CertificateMessage, cached: CachedCert, to: &Broadcas
             serialized.full.len() + serialized.lite.len() + serialized.domains_only.len();
         let _ = tx.send(serialized);
         stats.messages_sent.fetch_add(1, Ordering::Relaxed);
-        stats.certificates_processed.fetch_add(1, Ordering::Relaxed);
         stats
             .bytes_serialized
             .fetch_add(serialized_size as u64, Ordering::Relaxed);
         metrics::counter!("certstream_bytes_serialized_total").increment(serialized_size as u64);
-        messages_counter.increment(1);
+        counters.sent.increment(1);
     }
 }
 
@@ -688,7 +710,8 @@ mod broadcast_tests {
 
         let stats = Arc::new(ServerStats::new());
         let cache = Arc::new(CertificateCache::new(10));
-        let counter = metrics::counter!("test_messages_sent_guard");
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let counters = metrics::with_local_recorder(&recorder, || LogCounters::new("t", "id"));
         let streams = StreamConfig::default();
 
         let before_msgs = stats.messages_sent.load(Ordering::Relaxed);
@@ -701,7 +724,7 @@ mod broadcast_tests {
                 tx: &tx,
                 cache: &cache,
                 stats: &stats,
-                messages_counter: &counter,
+                counters: &counters,
                 streams: &streams,
                 retain_leaf: false,
                 resume: None,
@@ -730,7 +753,7 @@ mod broadcast_tests {
 
         let stats = Arc::new(ServerStats::new());
         let cache = Arc::new(CertificateCache::new(10));
-        let counter = metrics::counter!("test_messages_sent_active");
+        let counters = LogCounters::new("t", "id");
         let streams = StreamConfig::default();
 
         let before = stats.messages_sent.load(Ordering::Relaxed);
@@ -741,7 +764,7 @@ mod broadcast_tests {
                 tx: &tx,
                 cache: &cache,
                 stats: &stats,
-                messages_counter: &counter,
+                counters: &counters,
                 streams: &streams,
                 retain_leaf: false,
                 resume: None,

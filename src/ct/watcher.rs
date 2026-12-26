@@ -416,11 +416,7 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
 
     // Metric handles are registered once, with their labels, so the hot loop
     // does not allocate a label string per certificate.
-    let counter_messages = metrics::counter!(
-        "certstream_messages_sent",
-        "log" => log_name.clone(),
-        "source_id" => source_id.clone()
-    );
+    let counters = super::LogCounters::new(&log_name, &source_id);
     let counter_parse_failures = metrics::counter!(
         "certstream_parse_failures",
         "log" => log_name.clone(),
@@ -792,7 +788,7 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                         let job_log_key = log_id_for_msgs.clone();
                         let job_verification = verification;
                         let job_source = Arc::clone(&source);
-                        let job_counter_messages = counter_messages.clone();
+                        let job_counters = counters.clone();
                         let job_counter_parse_failures = counter_parse_failures.clone();
                         let job_log_name = log_name.clone();
                         let job_base_url = base_url.clone();
@@ -808,7 +804,7 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                                 tx: &job_tx,
                                 cache: &job_cache,
                                 stats: &job_stats,
-                                messages_counter: &job_counter_messages,
+                                counters: &job_counters,
                                 streams: &job_streams,
                                 retain_leaf: job_retain_leaf,
                                 resume: job_resume.as_deref(),

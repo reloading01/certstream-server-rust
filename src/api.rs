@@ -240,6 +240,15 @@ impl TrackedLog {
     }
 }
 
+fn lag_gauge(log: &str) -> metrics::Gauge {
+    metrics::gauge!("certstream_ct_log_lag_entries", "log" => log.to_string())
+}
+
+/// Unix time of the last answer from a log, 0 while there was none.
+fn last_success_gauge(log: &str) -> metrics::Gauge {
+    metrics::gauge!("certstream_ct_log_last_success_timestamp_seconds", "log" => log.to_string())
+}
+
 impl Default for LogTracker {
     fn default() -> Self {
         Self::new()
@@ -254,6 +263,7 @@ impl LogTracker {
     }
 
     pub fn register(&self, name: String, url: String, operator: String) {
+        last_success_gauge(&name).set(0.0);
         self.logs.insert(url.clone(), TrackedLog {
             name,
             url,
@@ -280,11 +290,17 @@ impl LogTracker {
     /// Drop a log the server has stopped watching, so `/api/logs` and the
     /// health rollup stop counting a watcher that no longer exists.
     ///
-    /// The Prometheus per-log gauges keep their last value until the process
-    /// restarts — the exporter has no per-series delete — so a retired log's
-    /// `certstream_ct_log_lag_entries` freezes rather than disappearing.
+    /// The exporter cannot delete a series, so the log's gauges become NaN,
+    /// which no alert matches, instead of keeping their last value.
     pub fn deregister(&self, url: &str) {
-        self.logs.remove(url);
+        let Some((_, log)) = self.logs.remove(url) else {
+            return;
+        };
+        // A log that moved is watched under the same name at its new address.
+        if !self.logs.iter().any(|other| other.name == log.name) {
+            last_success_gauge(&log.name).set(f64::NAN);
+            lag_gauge(&log.name).set(f64::NAN);
+        }
     }
 
     pub fn update(&self, url: &str, current_index: u64, tree_size: u64) {
@@ -299,8 +315,8 @@ impl LogTracker {
             // by 1.3M. Called once per poll per log, so the label clone is
             // ~45/s in the worst case.
             let lag = tree_size.saturating_sub(current_index);
-            metrics::gauge!("certstream_ct_log_lag_entries", "log" => entry.name.clone())
-                .set(lag as f64);
+            lag_gauge(&entry.name).set(lag as f64);
+            last_success_gauge(&entry.name).set(entry.last_success().unwrap_or(0) as f64);
         }
     }
 
@@ -725,6 +741,59 @@ mod tests {
         }
         Arc::new(health)
     }
+    #[test]
+    fn the_gauges_follow_the_last_answer_and_end_with_the_log() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let gauge = |metric: &str, log: &str| {
+            let series = format!("{metric}{{log=\"{log}\"}} ");
+            let page = recorder.handle().render();
+            page.lines()
+                .find_map(|line| line.strip_prefix(&series))
+                .unwrap_or_else(|| panic!("no {series}in {page}"))
+                .parse::<f64>()
+                .unwrap()
+        };
+        const LAST_SUCCESS: &str = "certstream_ct_log_last_success_timestamp_seconds";
+        const LAG: &str = "certstream_ct_log_lag_entries";
+
+        metrics::with_local_recorder(&recorder, || {
+            let tracker = LogTracker::new();
+            let register = |name: &str, url: &str| {
+                tracker.register(name.to_string(), url.to_string(), "op".to_string())
+            };
+            register("A", "https://a");
+            register("B", "https://b");
+            assert_eq!(gauge(LAST_SUCCESS, "A"), 0.0);
+
+            let health = Arc::new(LogHealth::new());
+            tracker.attach_health("https://a", Arc::clone(&health), Duration::ZERO);
+            health.record_failure(4);
+            tracker.update("https://a", 5, 10);
+            assert_eq!(gauge(LAST_SUCCESS, "A"), 0.0, "a failure is not an answer");
+
+            let before = chrono::Utc::now().timestamp() as f64;
+            health.record_success(1);
+            tracker.update("https://a", 10, 10);
+            let answered = gauge(LAST_SUCCESS, "A");
+            assert!(answered >= before);
+
+            // Started again, and failing since.
+            tracker.attach_health("https://a", failed(4), Duration::ZERO);
+            tracker.update("https://a", 10, 10);
+            assert_eq!(gauge(LAST_SUCCESS, "A"), answered);
+
+            // The log moves: both addresses carry the same name for a moment.
+            register("A", "https://a2");
+            tracker.deregister("https://a");
+            assert_eq!(gauge(LAST_SUCCESS, "A"), 0.0);
+
+            tracker.deregister("https://a2");
+            assert!(gauge(LAST_SUCCESS, "A").is_nan());
+            assert!(gauge(LAG, "A").is_nan());
+            assert_eq!(gauge(LAST_SUCCESS, "B"), 0.0);
+        });
+    }
+
 
     #[test]
     fn a_log_silent_for_too_long_is_unhealthy_without_a_failure() {
