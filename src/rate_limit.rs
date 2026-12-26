@@ -139,8 +139,12 @@ impl RateLimiter {
         }
 
         let mut key = limit_key(ip);
-        // The length locks every shard, so only a new client pays for it.
-        if !self.clients.contains_key(&key) && self.clients.len() >= MAX_TRACKED_CLIENTS {
+        // Only IPv6 is cheap to use up. The length locks every shard, so only a
+        // new client pays for it.
+        if key.is_ipv6()
+            && !self.clients.contains_key(&key)
+            && self.clients.len() >= MAX_TRACKED_CLIENTS
+        {
             key = OVERFLOW;
         }
 
@@ -363,6 +367,7 @@ mod tests {
         let late = limiter.check(network(MAX_TRACKED_CLIENTS + 200));
         assert!(matches!(late, RateLimitResult::Rejected { .. }), "{late:?}");
         assert!(matches!(limiter.check(known), RateLimitResult::Allowed));
+        assert!(matches!(limiter.check(ip(2)), RateLimitResult::Allowed));
     }
 
     #[test]
@@ -394,6 +399,8 @@ mod tests {
         let open_window = RateLimitConfig {
             window_seconds: 3600,
             window_max_requests: 3,
+            refill_rate: 1e12,
+            burst_window_seconds: 0,
             ..test_config(true)
         };
         assert!(matches!(
