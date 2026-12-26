@@ -312,7 +312,7 @@ async fn main() {
             started = nats::start(&config.nats, shutdown_token.clone()) => started,
             _ = shutdown_token.cancelled() => {
                 info!("server stopped before NATS was ready");
-                return;
+                std::process::exit(0);
             }
         };
         match started {
@@ -454,7 +454,7 @@ async fn main() {
             found = discovery => found,
             _ = shutdown_token.cancelled() => {
                 info!("server stopped before the CT log lists were read");
-                return;
+                std::process::exit(0);
             }
         };
 
@@ -578,6 +578,8 @@ async fn main() {
         std::process::exit(1);
     }
     info!("server stopped");
+    // Returning would wait for lookups of names no DNS server answers for.
+    std::process::exit(0);
 }
 
 fn spawn_signal_handler(shutdown_token: CancellationToken) {
