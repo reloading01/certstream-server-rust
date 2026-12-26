@@ -105,13 +105,7 @@ pub async fn run(
     // backfill is not a reason to spend someone else's request budget faster
     // than the streaming server would.
     let operator = crate::ct::normalize_operator(&log.operator);
-    let pace = Duration::from_millis(
-        config
-            .operator_rate_limits
-            .get(&operator)
-            .copied()
-            .unwrap_or(config.default_operator_rate_limit_ms),
-    );
+    let pace = Duration::from_millis(crate::ct::operator_interval_ms(config, &operator));
     let timeout = Duration::from_secs(config.request_timeout_secs);
 
     info!(

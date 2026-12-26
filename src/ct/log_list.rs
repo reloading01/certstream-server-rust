@@ -1,4 +1,4 @@
-use crate::config::{CustomCtLog, StaticCtLog, TreeSizeSource};
+use crate::config::{CtLogConfig, CustomCtLog, StaticCtLog, TreeSizeSource};
 use crate::ct::catalog::{self, CatalogFetch, SignedCatalog};
 use crate::ct::normalize::{normalize_log_origin, normalize_operator, normalize_url};
 use futures::future::join_all;
@@ -280,6 +280,18 @@ pub fn inherit_operators(discovered: &[CtLog], overrides: &mut [CtLog]) {
             override_log.operator = (*operator).to_string();
         }
     }
+}
+
+/// Milliseconds between requests to `operator`, given by its canonical key.
+/// The slowest wins when the config spells one operator several ways.
+pub fn operator_interval_ms(config: &CtLogConfig, operator: &str) -> u64 {
+    config
+        .operator_rate_limits
+        .iter()
+        .filter(|(name, _)| normalize_operator(name) == operator)
+        .map(|(_, ms)| *ms)
+        .max()
+        .unwrap_or(config.default_operator_rate_limit_ms)
 }
 
 /// Check local log overrides against discovered catalog identity.

@@ -1231,12 +1231,7 @@ fn spawn_pool(
         // instead of a hardcoded shared default.
         let op = ct::normalize_operator(&log.operator);
         pool.operator_limiters.entry(op.clone()).or_insert_with(|| {
-            let ms = ctx
-                .config
-                .operator_rate_limits
-                .get(&op)
-                .copied()
-                .unwrap_or(ctx.config.default_operator_rate_limit_ms);
+            let ms = ct::operator_interval_ms(&ctx.config, &op);
             // Burst = fetch_concurrency so a watcher can pipeline its
             // catch-up fetches; sustained rate stays 1 per `ms`.
             Arc::new(ct::OperatorLimiter::adaptive(
@@ -2284,6 +2279,25 @@ mod tests {
             (rfc, static_ct)
         }
 
+        /// Apply a complete list of `logs`. Returns (started, stopped).
+        fn reconcile(&self, logs: Vec<ct::CtLog>) -> (usize, usize) {
+            let resolved = ResolvedLogs {
+                logs,
+                local_keys: HashSet::new(),
+                complete: true,
+            };
+            let (_, _, started, stopped) = reconcile_pool(
+                &mut self.pool.lock(),
+                resolved,
+                &self.config,
+                &self.ctx.tracker,
+                &self.ctx,
+                &self.transport,
+                false,
+            );
+            (started, stopped)
+        }
+
         fn refresh_every(&self, interval: Duration) {
             spawn_log_refresh(
                 self.config.clone(),
@@ -2493,5 +2507,42 @@ mod tests {
             logs.into_iter().find(|l| l.name == name).unwrap().operator
         };
         assert_eq!(operator("mine"), operator("a"), "they share a rate limit");
+    }
+
+    /// The pace a new watcher of `log` gets, on the paused clock.
+    async fn request_interval(rig: &Rig, log: ct::CtLog) -> Duration {
+        let operator = ct::normalize_operator(&log.operator);
+        rig.reconcile(vec![log]);
+        let limiter = rig.pool.lock().operator_limiters[&operator].clone();
+        for _ in 0..10 {
+            limiter.tick().await;
+        }
+        let start = tokio::time::Instant::now();
+        limiter.tick().await;
+        start.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn operator_rate_limits_apply_however_the_name_is_spelled() {
+        for (limits, expected_ms) in [
+            ("{cloudflare: 125}", 125),
+            ("{Cloudflare: 125}", 125),
+            ("{'CloudFlare.': 125, other: 50}", 125),
+            ("{CloudFlare: 40, Cloudflare: 125, cloudflare: 60}", 125),
+            ("{other: 50}", 25),
+        ] {
+            let rig = Rig::new(
+                &FakeNet::default(),
+                &format!("ct_log: {{operator_rate_limits: {limits}}}"),
+            );
+            rig.ctx.shutdown.cancel();
+            let mut log = test_log("a", "http://127.0.0.1:1", None);
+            log.operator = ct::normalize_operator("Cloudflare");
+            let interval = request_interval(&rig, log).await;
+            assert!(
+                interval.abs_diff(Duration::from_millis(expected_ms)) < Duration::from_millis(2),
+                "{limits}: {interval:?}"
+            );
+        }
     }
 }
