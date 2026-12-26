@@ -296,15 +296,21 @@ async fn fake_ct(n: usize) -> String {
     growing_ct(n, n).await.0
 }
 
+fn certificates(n: usize) -> Vec<Vec<u8>> {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let certificate = |i| {
+        let params = rcgen::CertificateParams::new(vec![format!("h{i}.example")]).unwrap();
+        params.self_signed(&key).unwrap().der().to_vec()
+    };
+    (0..n).map(certificate).collect()
+}
+
 /// A log of `n` certificates that starts with `size` of them published.
 async fn growing_ct(n: usize, size: usize) -> (String, Arc<AtomicU64>) {
-    let key = rcgen::KeyPair::generate().unwrap();
-    let certs = (0..n)
-        .map(|i| {
-            let params = rcgen::CertificateParams::new(vec![format!("h{i}.example")]).unwrap();
-            params.self_signed(&key).unwrap().der().to_vec()
-        })
-        .collect();
+    serve_ct(certificates(n), size).await
+}
+
+async fn serve_ct(certs: Vec<Vec<u8>>, size: usize) -> (String, Arc<AtomicU64>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = listener.local_addr().unwrap().to_string();
     let url = format!("http://{origin}");
@@ -992,6 +998,35 @@ async fn a_watcher_stopped_while_publishing_leaves_no_hole() {
         (Some(1_024), 1_024)
     );
     watch.task.abort();
+}
+
+/// The live streams drop a certificate that was seen before, the stream keeps
+/// one record per log entry, and an entry nobody can read holds nothing back.
+#[tokio::test]
+async fn every_readable_entry_is_stored_also_a_known_certificate() {
+    let mut certs = certificates(128);
+    certs[5] = vec![1; 4];
+    certs.extend(certs.clone());
+    let (url, _) = serve_ct(certs, 256).await;
+    for static_ct in [false, true] {
+        let (broker, config) = Broker::start(1 << 20);
+        let sink = nats::start(&config, CancellationToken::new())
+            .await
+            .unwrap();
+        let state = state_from_zero(&url, 256, &sink);
+        let mut watch = Watch::start(&url, &state, &sink, StreamConfig::default(), static_ct);
+        until(SOON, || sink.acks.acked_index(&url) == Some(256)).await;
+        assert_eq!(
+            (
+                sink.acks.acked_index(&url),
+                broker.stored_ids().len(),
+                watch.live()
+            ),
+            (Some(256), 254, 127),
+            "static={static_ct}"
+        );
+        watch.task.abort();
+    }
 }
 
 #[tokio::test]

@@ -434,6 +434,29 @@ async fn a_dead_log_is_probed_every_two_minutes() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn retry_after_is_kept_when_entries_are_refused() {
+    for (kind, part) in [(Kind::Rfc6962, "get-entries"), (Kind::StaticCt, "/tile/")] {
+        let log = FakeLog::start(|host| {
+            move |at, path: &str| match path {
+                _ if path == kind.head_path() => kind.head(&host, 256),
+                _ if at < 1.0 => Reply::status(429).header("retry-after", "50"),
+                _ if kind == Kind::StaticCt => Reply::ok(data_tile(256, 4)),
+                _ => entries(path, "AAAA").1,
+            }
+        })
+        .await;
+        let config = CtLogConfig {
+            fetch_concurrency: 1,
+            ..CtLogConfig::default()
+        };
+        let watch = Watch::start(kind, &log, Some(0), config);
+        watch.reaches(256, 100).await;
+        let asked = log.times(part);
+        assert!(asked[1] - asked[0] >= 49.0, "{kind:?}: {asked:.0?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn retry_after_is_kept_while_looking_for_the_start() {
     for kind in [Kind::Rfc6962, Kind::StaticCt] {
         let log = FakeLog::start(|host| {
