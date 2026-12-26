@@ -47,6 +47,9 @@ pub struct StateManager {
     file_path: Option<String>,
     states: DashMap<String, LogState>,
     dirty: AtomicBool,
+    /// Held for a whole save. The last save before exit has to wait for one in
+    /// progress, which the runtime would otherwise drop between two steps.
+    saving: tokio::sync::Mutex<()>,
     /// When set, the position written to disk is the one a durable output has
     /// acknowledged, not the one the watcher has read. Saving the read
     /// position with a durable sink configured would let a restart skip
@@ -66,6 +69,7 @@ impl StateManager {
             file_path: file_path.clone(),
             states: DashMap::new(),
             dirty: AtomicBool::new(false),
+            saving: tokio::sync::Mutex::new(()),
             ack_gate: arc_swap::ArcSwapOption::empty(),
         });
 
@@ -164,6 +168,7 @@ impl StateManager {
     }
 
     pub async fn save_if_dirty(&self) {
+        let _saving = self.saving.lock().await;
         // Clear the dirty flag *before* snapshotting so that any concurrent
         // update_index call during the save re-marks dirty and gets caught
         // by the next tick. If we cleared after the snapshot (the previous
@@ -225,10 +230,6 @@ impl StateManager {
         match tokio::fs::rename(&tmp_path, path).await {
             Ok(_) => {
                 debug!(path = %path, "saved state to file");
-                true
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                debug!(path = %path, "state already saved by concurrent flush");
                 true
             }
             Err(e) => {
@@ -595,6 +596,31 @@ mod tests {
         // Temp file should not exist
         assert!(!std::path::Path::new(&format!("{}.tmp", path)).exists());
 
+        cleanup_file(&path);
+    }
+
+    /// What `main` does on a signal: the periodic task and the last save run at
+    /// once, and the runtime goes away as soon as the last save returns.
+    #[test]
+    fn the_last_save_before_exit_reaches_the_file() {
+        let path = temp_state_path("exit_save");
+        cleanup_file(&path);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let manager = StateManager::new(Some(path.clone()), StateRecovery::Fresh).unwrap();
+            let cancel = CancellationToken::new();
+            manager.clone().start_periodic_save(Duration::from_secs(30), cancel.clone());
+            tokio::task::yield_now().await;
+            manager.update_index("log1", 700, 900);
+            cancel.cancel();
+            // Lets the periodic task take the dirty flag first.
+            tokio::task::yield_now().await;
+            manager.save_if_dirty().await;
+        });
+        drop(runtime);
+
+        let reloaded = StateManager::new(Some(path.clone()), StateRecovery::Fail).unwrap();
+        assert_eq!(reloaded.get_index("log1"), Some(700));
         cleanup_file(&path);
     }
 }
