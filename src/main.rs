@@ -319,9 +319,14 @@ async fn main() {
             .watch_path
             .clone()
             .or(config.config_path.clone());
-        manager
-            .clone()
-            .start_watching(watch_path, Duration::from_secs(1), shutdown_token.clone());
+        if let Err(e) = manager.clone().start_watching(
+            watch_path,
+            Duration::from_secs(1),
+            shutdown_token.clone(),
+        ) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
         info!("hot reload enabled");
         Some(manager)
     } else {

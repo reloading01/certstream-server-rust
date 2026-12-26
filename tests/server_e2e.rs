@@ -224,3 +224,23 @@ async fn a_reload_keeps_what_the_environment_set() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn a_separate_watch_file_applies_from_the_start() {
+    let dir = empty_dir("watch-file");
+    let watched = dir.join("access.yaml");
+    std::fs::write(&watched, "auth: {enabled: true, tokens: [watched]}\n").unwrap();
+    std::fs::write(
+        dir.join("config.yaml"),
+        format!(
+            "hot_reload: {{enabled: true, watch_path: {:?}}}\nprotocols: {{api: true}}\n",
+            watched
+        ),
+    )
+    .unwrap();
+
+    let server = Server::start(&dir, &[]).await;
+    assert_eq!(server.stats(None).await, 401);
+    assert_eq!(server.stats(Some("watched")).await, 200);
+    let _ = std::fs::remove_dir_all(&dir);
+}

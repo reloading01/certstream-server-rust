@@ -36,27 +36,25 @@ impl HotReloadManager {
         metrics::counter!("certstream_config_reloads").increment(1);
     }
 
-    /// Compares the file's content every `every` rather than waiting for file
-    /// events, which stop once the file is replaced. A change is applied when
-    /// two looks in a row agree, so a half-written file is not.
+    /// Applies the file, then again whenever its content changes. A change
+    /// counts once two looks in a row agree, so a half-written file does not.
     pub fn start_watching(
         self: Arc<Self>,
         config_path: Option<String>,
         every: Duration,
         cancel: CancellationToken,
-    ) {
+    ) -> Result<(), String> {
         let Some(path) = config_path else {
             info!("hot reload: no config file specified, disabled");
-            return;
+            return Ok(());
         };
 
-        let mut applied = match std::fs::read_to_string(&path) {
-            Ok(content) => Some(content),
-            Err(e) => {
-                warn!(path = %path, error = %e, "hot reload: config file cannot be read, disabled");
-                return;
-            }
-        };
+        let content = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read the hot reload file {path}: {e}"))?;
+        let initial = load_hot_reloadable_config(&content, &self.get())
+            .ok_or_else(|| format!("the hot reload file {path} is not valid"))?;
+        self.config.store(Arc::new(initial));
+        let mut applied = Some(content);
         info!(path = %path, "hot reload: watching config file for changes");
 
         tokio::spawn(async move {
@@ -90,6 +88,7 @@ impl HotReloadManager {
                 last_seen = now;
             }
         });
+        Ok(())
     }
 }
 
@@ -236,8 +235,7 @@ auth:
     }
 
     /// Editors, `sed -i` and ConfigMaps put a new file under the name, and the
-    /// name may be missing for a moment. Every change has to arrive, not only
-    /// the first.
+    /// name may be missing for a moment.
     #[tokio::test]
     async fn every_change_is_applied_however_the_file_is_written() {
         let named = |name: &str| {
@@ -253,7 +251,9 @@ auth:
             path.to_str().map(str::to_string),
             Duration::from_millis(5),
             cancel.clone(),
-        );
+        )
+        .unwrap();
+        assert_eq!(manager.get().connection_limit.max_connections, 1);
 
         for max in 2..6 {
             if max % 2 == 0 {
