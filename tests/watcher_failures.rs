@@ -1,0 +1,283 @@
+//! Both watchers against a log that misbehaves, over a real socket and on a clock
+//! that runs about 150 times as fast, so a wait of minutes takes a second.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::Response;
+use certstream_server_rust::api::{CertificateCache, LogStatus, LogTracker, ServerStats};
+use certstream_server_rust::config::{
+    CtLogConfig, CustomCtLog, StateRecovery, StaticCtLog, StreamConfig,
+};
+use certstream_server_rust::ct::static_ct::{IssuerCache, run_static_ct_watcher};
+use certstream_server_rust::ct::watcher::run_watcher_with_cache;
+use certstream_server_rust::ct::{CtLog, WatcherContext};
+use certstream_server_rust::dedup::DedupFilter;
+use certstream_server_rust::filter::FilterHub;
+use certstream_server_rust::state::StateManager;
+use parking_lot::Mutex;
+use tokio::sync::broadcast;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+struct Reply {
+    status: u16,
+    headers: Vec<(&'static str, String)>,
+    body: bytes::Bytes,
+    delay: Duration,
+}
+
+impl Reply {
+    fn ok(body: impl Into<bytes::Bytes>) -> Self {
+        Self {
+            status: 200,
+            headers: Vec::new(),
+            body: body.into(),
+            delay: Duration::ZERO,
+        }
+    }
+
+    fn status(status: u16) -> Self {
+        Self {
+            status,
+            ..Self::ok("")
+        }
+    }
+}
+
+/// Answers a request, given the seconds since the log started and its path.
+type Script = dyn Fn(f64, &str) -> Reply + Send + Sync;
+
+#[derive(Clone)]
+struct FakeLog {
+    host: String,
+    started: Instant,
+    script: Arc<Script>,
+    requests: Arc<Mutex<Vec<(f64, String)>>>,
+}
+
+impl FakeLog {
+    /// `script` gets the host the log listens on, which is its origin.
+    async fn start<S>(script: impl FnOnce(String) -> S) -> Self
+    where
+        S: Fn(f64, &str) -> Reply + Send + Sync + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let log = Self {
+            script: Arc::new(script(host.clone())),
+            host,
+            started: Instant::now(),
+            requests: Arc::default(),
+        };
+        let app = Router::new().fallback(answer).with_state(log.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        log
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.host)
+    }
+
+    /// When each request whose path contains `part` came in, in seconds.
+    fn times(&self, part: &str) -> Vec<f64> {
+        let requests = self.requests.lock();
+        requests
+            .iter()
+            .filter(|(_, path)| path.contains(part))
+            .map(|(at, _)| *at)
+            .collect()
+    }
+
+    /// Longest time the log was left alone up to `until`.
+    fn longest_pause(&self, until: f64) -> f64 {
+        let mut times = self.times("");
+        times.push(until);
+        times.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max)
+    }
+}
+
+async fn answer(State(log): State<FakeLog>, request: Request) -> Response<Body> {
+    let path = request.uri().path_and_query().unwrap().to_string();
+    let at = log.started.elapsed().as_secs_f64();
+    let reply = (log.script)(at, &path);
+    log.requests.lock().push((at, path));
+    tokio::time::sleep(reply.delay).await;
+    let mut response = Response::builder().status(reply.status);
+    for (name, value) in reply.headers {
+        response = response.header(name, value);
+    }
+    response.body(Body::from(reply.body)).unwrap()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Rfc6962,
+    StaticCt,
+}
+
+impl Kind {
+    fn head(self, host: &str, tree_size: u64) -> Reply {
+        match self {
+            Self::Rfc6962 => Reply::ok(format!("{{\"tree_size\":{tree_size}}}")),
+            Self::StaticCt => Reply::ok(checkpoint(host, tree_size)),
+        }
+    }
+}
+
+fn checkpoint(host: &str, tree_size: u64) -> String {
+    format!(
+        "{host}\n{tree_size}\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n\n— {host} AAAAAAAA\n"
+    )
+}
+
+struct Watch {
+    tracker: Arc<LogTracker>,
+}
+
+impl Watch {
+    /// Watch `log`, resuming from `saved` if there is a saved position.
+    fn start(kind: Kind, log: &FakeLog, saved: Option<u64>, config: CtLogConfig) -> Self {
+        Self::start_with(kind, log, saved, config, serde_json::json!({}))
+    }
+
+    fn start_with(
+        kind: Kind,
+        log: &FakeLog,
+        saved: Option<u64>,
+        config: CtLogConfig,
+        static_fields: serde_json::Value,
+    ) -> Self {
+        let url = log.url();
+        let state = StateManager::new(None, StateRecovery::default()).unwrap();
+        if let Some(index) = saved {
+            state.update_index(&url, index, index);
+        }
+        let tracker = Arc::new(LogTracker::new());
+        tracker.register("fake log".into(), url.clone(), "fake".into());
+        let (tx, _) = broadcast::channel(16);
+        let ctx = WatcherContext {
+            client: reqwest::Client::new(),
+            tx: tx.clone(),
+            config: Arc::new(config),
+            state_manager: state.clone(),
+            cache: Arc::new(CertificateCache::new(16)),
+            stats: Arc::new(ServerStats::new()),
+            tracker: tracker.clone(),
+            shutdown: CancellationToken::new(),
+            dedup: Arc::new(DedupFilter::new()),
+            rate_limiter: None,
+            streams: Arc::new(StreamConfig::default()),
+            filters: FilterHub::new(tx),
+            nats: None,
+            issuer_cache: Arc::new(IssuerCache::new()),
+            resume: None,
+        };
+        match kind {
+            Kind::Rfc6962 => {
+                let log = CtLog::from(CustomCtLog {
+                    name: "fake log".into(),
+                    url: url.clone(),
+                    expected_log_id: None,
+                    batch_size: None,
+                    poll_interval_ms: None,
+                });
+                tokio::spawn(run_watcher_with_cache(log, ctx));
+            }
+            Kind::StaticCt => {
+                let mut log = serde_json::json!({ "name": "fake log", "url": url });
+                log.as_object_mut()
+                    .unwrap()
+                    .extend(static_fields.as_object().unwrap().clone());
+                let log: StaticCtLog = serde_json::from_value(log).unwrap();
+                tokio::spawn(run_static_ct_watcher(log.into(), ctx));
+            }
+        }
+        Self { tracker }
+    }
+
+    fn status(&self) -> LogStatus {
+        self.tracker.get_all().remove(0)
+    }
+}
+
+const TICK: Duration = Duration::from_millis(100);
+
+/// Moves the paused clock by one tick. The runtime would skip to the next timer
+/// as soon as it is idle, which it also is while a response is on its way.
+async fn tick() {
+    std::thread::sleep(Duration::from_micros(500));
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(TICK).await;
+}
+
+async fn secs(secs: u64) {
+    for _ in 0..secs * 10 {
+        tick().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_log_that_stops_answering_turns_unhealthy() {
+    for kind in [Kind::Rfc6962, Kind::StaticCt] {
+        let log = FakeLog::start(|host| {
+            move |at, _: &str| match at {
+                ..5.0 => kind.head(&host, 1024),
+                _ => Reply::status(503),
+            }
+        })
+        .await;
+        let watch = Watch::start(kind, &log, Some(1024), CtLogConfig::default());
+        secs(4).await;
+        assert_eq!(watch.status().status, "healthy", "{kind:?}");
+        assert_eq!(watch.status().tree_size, 1024, "{kind:?}");
+        assert!(watch.status().last_success.is_some(), "{kind:?}");
+
+        secs(56).await;
+        assert_eq!(watch.status().status, "unhealthy", "{kind:?}");
+        assert_eq!(watch.status().total_errors, 5, "{kind:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_log_that_was_never_read_is_unhealthy() {
+    for kind in [Kind::Rfc6962, Kind::StaticCt] {
+        let log = FakeLog::start(|_| |_, _: &str| Reply::status(503)).await;
+        let watch = Watch::start(kind, &log, None, CtLogConfig::default());
+        secs(20).await;
+        assert_eq!(watch.status().status, "unhealthy", "{kind:?}");
+        assert_eq!(watch.status().last_success, None, "{kind:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failures_spread_over_an_idle_log_do_not_add_up() {
+    for (kind, fields) in [
+        (Kind::Rfc6962, serde_json::json!({})),
+        (
+            Kind::StaticCt,
+            serde_json::json!({ "tree_size_source": "get_sth" }),
+        ),
+    ] {
+        let polls = AtomicU32::new(0);
+        let log = FakeLog::start(|host| {
+            move |_, _: &str| match polls.fetch_add(1, Ordering::Relaxed) % 5 {
+                4 => Reply::status(500),
+                _ => Kind::Rfc6962.head(&host, 1024),
+            }
+        })
+        .await;
+        let config = CtLogConfig::default();
+        let watch = Watch::start_with(kind, &log, Some(1024), config, fields);
+        secs(300).await;
+        let pause = log.longest_pause(300.0);
+        assert!(pause < 20.0, "{kind:?} not asked for {pause:.0} s");
+        assert_eq!(watch.status().status, "healthy", "{kind:?}");
+    }
+}

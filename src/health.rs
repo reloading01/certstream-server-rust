@@ -163,3 +163,40 @@ pub async fn example_json() -> Json<CertificateMessage> {
 
     Json(example)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ct::watcher::LogHealth;
+
+    /// `/health/deep` with `dead` of `total` logs unable to answer.
+    async fn deep_health_with(dead: usize, total: usize) -> (StatusCode, &'static str) {
+        let tracker = LogTracker::new();
+        for i in 0..total {
+            let url = format!("https://log{i}.example");
+            tracker.register(format!("log {i}"), url.clone(), "op".to_string());
+            let health = Arc::new(LogHealth::new());
+            if i < dead {
+                health.record_failure(1);
+            }
+            tracker.attach_health(&url, health, std::time::Duration::from_secs(1));
+        }
+        let state = Arc::new(HealthState {
+            log_tracker: Arc::new(tracker),
+            limiter: ConnectionLimiter::new(Default::default(), None),
+            started_at: std::time::Instant::now(),
+        });
+        let (code, body) = deep_health(State(state)).await;
+        (code, body.status)
+    }
+
+    #[tokio::test]
+    async fn deep_health_fails_only_when_most_logs_are_dead() {
+        assert_eq!(deep_health_with(0, 5).await, (StatusCode::OK, "healthy"));
+        assert_eq!(deep_health_with(1, 5).await, (StatusCode::OK, "degraded"));
+        assert_eq!(deep_health_with(2, 5).await, (StatusCode::OK, "degraded"));
+        let dead = (StatusCode::SERVICE_UNAVAILABLE, "unhealthy");
+        assert_eq!(deep_health_with(3, 5).await, dead);
+        assert_eq!(deep_health_with(1, 1).await, dead);
+    }
+}

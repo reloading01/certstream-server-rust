@@ -1203,7 +1203,11 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                 }
             }
         };
-        let Some(tree_size) = initial else { return };
+        let Some(tree_size) = initial else {
+            health.record_failure(1);
+            tracker.attach_health(&base_url, health, poll_interval);
+            return;
+        };
         let tree_size = if tree_size_source == TreeSizeSource::GetSth {
             full_tile_floor(tree_size)
         } else {
@@ -1219,6 +1223,7 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
         );
         start
     };
+    tracker.attach_health(&base_url, Arc::clone(&health), poll_interval);
 
     // The durable output's acknowledged position starts where this watcher
     // does, so the contiguous prefix has something to grow from.
@@ -1466,15 +1471,12 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
         );
 
         if current_index >= read_to {
+            if tree_size >= current_index {
+                health.record_success(config.healthy_threshold);
+            }
             // Keep the tracker current even when fully caught up so that /api/logs
             // shows the correct index/tree_size instead of 0/0 after a restart.
-            tracker.update(
-                &base_url,
-                health.status(),
-                current_index,
-                tree_size,
-                health.total_errors(),
-            );
+            tracker.update(&base_url, current_index, tree_size);
             behind_since = None;
             sleep(super::idle_poll_delay(
                 poll_interval,
@@ -1508,13 +1510,7 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
             queued.clear();
             next_unqueued = current_index;
             state_manager.update_index(&base_url, current_index, tree_size);
-            tracker.update(
-                &base_url,
-                health.status(),
-                current_index,
-                tree_size,
-                health.total_errors(),
-            );
+            tracker.update(&base_url, current_index, tree_size);
         }
 
         // Drain: tiles are fetched `fetch_concurrency`-deep as spawned tasks
@@ -1724,13 +1720,7 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
 
                 current_index = tile_start_index + entries_in_tile;
                 state_manager.update_index(&base_url, current_index, tree_size);
-                tracker.update(
-                    &base_url,
-                    health.status(),
-                    current_index,
-                    tree_size,
-                    health.total_errors(),
-                );
+                tracker.update(&base_url, current_index, tree_size);
                 continue;
             }
 
@@ -1943,7 +1933,6 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
             let job_base_url = base_url.clone();
             let job_state_manager = Arc::clone(&state_manager);
             let job_tracker = Arc::clone(&tracker);
-            let job_health = Arc::clone(&health);
             let full_stream_enabled = streams.full;
             // Identical for every leaf in the tile — format once.
             let tile_cert_link =
@@ -2096,13 +2085,7 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                 );
 
                 job_state_manager.update_index(&job_base_url, tile_end, tree_size);
-                job_tracker.update(
-                    &job_base_url,
-                    job_health.status(),
-                    tile_end,
-                    tree_size,
-                    job_health.total_errors(),
-                );
+                job_tracker.update(&job_base_url, tile_end, tree_size);
                 (durable, skipped, newest_submission)
             });
             match join.await {

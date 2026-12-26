@@ -1,8 +1,9 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use tokio::time::Instant;
 use tracing::{debug, error, info};
 
 use super::{
@@ -32,6 +33,8 @@ struct LogHealthInner {
     consecutive_failures: u32,
     consecutive_successes: u32,
     total_errors: u64,
+    /// Unix time the log last answered with something that could be used.
+    last_success: Option<i64>,
     status: HealthStatus,
     circuit: CircuitState,
     circuit_opened_at: Option<Instant>,
@@ -178,6 +181,7 @@ impl LogHealth {
                 consecutive_failures: 0,
                 consecutive_successes: 0,
                 total_errors: 0,
+                last_success: None,
                 status: HealthStatus::Healthy,
                 circuit: CircuitState::Closed,
                 circuit_opened_at: None,
@@ -189,6 +193,7 @@ impl LogHealth {
 
     pub fn record_success(&self, healthy_threshold: u32) {
         let mut s = self.inner.lock();
+        s.last_success = Some(chrono::Utc::now().timestamp());
         s.consecutive_failures = 0;
         s.current_backoff_ms = Self::MIN_BACKOFF_MS;
         s.consecutive_successes = s.consecutive_successes.saturating_add(1);
@@ -240,6 +245,10 @@ impl LogHealth {
 
     pub fn total_errors(&self) -> u64 {
         self.inner.lock().total_errors
+    }
+
+    pub fn last_success(&self) -> Option<i64> {
+        self.inner.lock().last_success
     }
 
     pub fn get_backoff(&self) -> Duration {
@@ -471,10 +480,13 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
             Err(e) => {
                 error!(log = %log.description, error = %e, "failed to get initial tree size after retries; the supervisor will start the watcher again");
                 metrics::counter!("certstream_worker_init_failures").increment(1);
+                health.record_failure(1);
+                tracker.attach_health(&base_url, health, poll_interval);
                 return;
             }
         }
     };
+    tracker.attach_health(&base_url, Arc::clone(&health), poll_interval);
 
     // The durable output's acknowledged position starts where this watcher
     // does, so the contiguous prefix has something to grow from.
@@ -590,7 +602,7 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
             .increment(1);
         }
         high_water_tree_size = high_water_tree_size.max(tree_size);
-        let head_polled = std::time::Instant::now();
+        let head_polled = Instant::now();
 
         if current_index >= tree_size {
             // Caught up — idle point. If the last catch-up left a burst-sized
@@ -604,6 +616,12 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                 json_buf = Vec::new();
             }
             behind_since = None;
+            // Only here does a head alone count as a success: while entries wait
+            // to be read, it would keep hiding that they cannot be.
+            if tree_size >= current_index {
+                health.record_success(config.healthy_threshold);
+            }
+            tracker.update(&base_url, current_index, tree_size);
             sleep(super::idle_poll_delay(poll_interval, unchanged_polls, poll_interval * 4)).await;
             unchanged_polls = unchanged_polls.saturating_add(1);
             continue;
@@ -629,13 +647,7 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
             }
             current_index = target;
             state_manager.update_index(&base_url, current_index, tree_size);
-            tracker.update(
-                &base_url,
-                health.status(),
-                current_index,
-                tree_size,
-                health.total_errors(),
-            );
+            tracker.update(&base_url, current_index, tree_size);
         }
 
         // Drain every batch available under this STH before re-polling
@@ -761,7 +773,6 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
 
                 match parse_result {
                     Ok(entries_resp) => {
-                        health.record_success(config.healthy_threshold);
                         let count = entries_resp.entries.len();
 
                         // M-2 fix: an empty response must not advance the index —
@@ -781,6 +792,7 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                             sleep(poll_interval).await;
                             break 'drain;
                         }
+                        health.record_success(config.healthy_threshold);
 
                         // Base64 decode + X.509 parse + hashing for a whole
                         // batch is pure CPU with no yield points. Run it on the
@@ -808,7 +820,6 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                         let job_base_url = base_url.clone();
                         let job_state_manager = Arc::clone(&state_manager);
                         let job_tracker = Arc::clone(&tracker);
-                        let job_health = Arc::clone(&health);
                         let full_stream_enabled = streams.full;
                         let join = tokio::task::spawn_blocking(move || {
                             let mut max_index_seen = batch_start;
@@ -925,13 +936,7 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
 
                             let next_index = max_index_seen + 1;
                             job_state_manager.update_index(&job_base_url, next_index, tree_size);
-                            job_tracker.update(
-                                &job_base_url,
-                                job_health.status(),
-                                next_index,
-                                tree_size,
-                                job_health.total_errors(),
-                            );
+                            job_tracker.update(&job_base_url, next_index, tree_size);
                             (max_index_seen, durable, skipped, newest_submission)
                         });
                         let (max_index_seen, durable, skipped, newest_submission) = match join.await {

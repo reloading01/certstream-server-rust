@@ -9,11 +9,11 @@ use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
 
-use crate::ct::watcher::HealthStatus;
+use crate::ct::watcher::{HealthStatus, LogHealth};
 use crate::models::{LeafCert, Subject};
 
 /// Uppercases and strips separators over bytes rather than chars: hashes are
@@ -189,15 +189,36 @@ pub struct LogTracker {
     logs: DashMap<String, TrackedLog>,
 }
 
+/// A log nothing was read from for this long is unhealthy even without a run
+/// of failures: a 429 is not counted as one.
+const SILENT_AFTER_SECS: i64 = 15 * 60;
+
 pub struct TrackedLog {
     pub name: String,
     pub url: String,
     pub operator: String,
-    pub status: HealthStatus,
     pub current_index: u64,
     pub tree_size: u64,
-    pub total_errors: u64,
-    pub last_success: Option<i64>,
+    /// The running watcher's own state, read when it is asked for.
+    health: Arc<LogHealth>,
+    /// Last success of the watchers that ran before this one.
+    earlier_success: Option<i64>,
+    registered_at: i64,
+    silent_after_secs: i64,
+}
+
+impl TrackedLog {
+    fn last_success(&self) -> Option<i64> {
+        self.health.last_success().or(self.earlier_success)
+    }
+
+    fn status_at(&self, now: i64) -> HealthStatus {
+        if now - self.last_success().unwrap_or(self.registered_at) > self.silent_after_secs {
+            HealthStatus::Unhealthy
+        } else {
+            self.health.status()
+        }
+    }
 }
 
 impl Default for LogTracker {
@@ -218,12 +239,23 @@ impl LogTracker {
             name,
             url,
             operator,
-            status: HealthStatus::Healthy,
             current_index: 0,
             tree_size: 0,
-            total_errors: 0,
-            last_success: None,
+            health: Arc::new(LogHealth::new()),
+            earlier_success: None,
+            registered_at: chrono::Utc::now().timestamp(),
+            silent_after_secs: SILENT_AFTER_SECS,
         });
+    }
+
+    /// Hand over a watcher's health once it knows whether it can read its log.
+    /// A caught-up watcher asks its log every four poll intervals at the slowest.
+    pub fn attach_health(&self, url: &str, health: Arc<LogHealth>, poll_interval: Duration) {
+        if let Some(mut entry) = self.logs.get_mut(url) {
+            entry.earlier_success = entry.last_success();
+            entry.health = health;
+            entry.silent_after_secs = SILENT_AFTER_SECS.max(poll_interval.as_secs() as i64 * 8);
+        }
     }
 
     /// Drop a log the server has stopped watching, so `/api/logs` and the
@@ -236,13 +268,10 @@ impl LogTracker {
         self.logs.remove(url);
     }
 
-    pub fn update(&self, url: &str, status: HealthStatus, current_index: u64, tree_size: u64, total_errors: u64) {
+    pub fn update(&self, url: &str, current_index: u64, tree_size: u64) {
         if let Some(mut entry) = self.logs.get_mut(url) {
-            entry.status = status;
             entry.current_index = current_index;
             entry.tree_size = tree_size;
-            entry.total_errors = total_errors;
-            entry.last_success = Some(chrono::Utc::now().timestamp());
 
             // How far behind the log's head we are. `status` only answers
             // "are requests succeeding", so a log can sit healthy while
@@ -257,6 +286,7 @@ impl LogTracker {
     }
 
     pub fn get_all(&self) -> Vec<LogStatus> {
+        let now = chrono::Utc::now().timestamp();
         self.logs
             .iter()
             .map(|entry| {
@@ -265,15 +295,15 @@ impl LogTracker {
                     name: l.name.clone(),
                     url: l.url.clone(),
                     operator: l.operator.clone(),
-                    status: match l.status {
+                    status: match l.status_at(now) {
                         HealthStatus::Healthy => "healthy".to_string(),
                         HealthStatus::Degraded => "degraded".to_string(),
                         HealthStatus::Unhealthy => "unhealthy".to_string(),
                     },
                     current_index: l.current_index,
                     tree_size: l.tree_size,
-                    total_errors: l.total_errors,
-                    last_success: l.last_success,
+                    total_errors: l.health.total_errors(),
+                    last_success: l.last_success(),
                 }
             })
             .collect()
@@ -283,8 +313,9 @@ impl LogTracker {
         let mut healthy = 0usize;
         let mut degraded = 0usize;
         let mut unhealthy = 0usize;
+        let now = chrono::Utc::now().timestamp();
         for entry in self.logs.iter() {
-            match entry.status {
+            match entry.status_at(now) {
                 HealthStatus::Healthy => healthy += 1,
                 HealthStatus::Degraded => degraded += 1,
                 HealthStatus::Unhealthy => unhealthy += 1,
@@ -602,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn log_tracker_update_changes_fields() {
+    fn log_tracker_reads_the_state_its_watcher_holds() {
         let tracker = LogTracker::new();
         tracker.register(
             "Log A".to_string(),
@@ -610,14 +641,63 @@ mod tests {
             "Op A".to_string(),
         );
 
-        tracker.update("https://ct.test/a", HealthStatus::Degraded, 500, 1000, 3);
+        let health = Arc::new(LogHealth::new());
+        tracker.attach_health(
+            "https://ct.test/a",
+            Arc::clone(&health),
+            Duration::from_secs(1),
+        );
+        tracker.update("https://ct.test/a", 500, 1000);
+        let log = tracker.get_all().remove(0);
+        assert_eq!((log.current_index, log.tree_size), (500, 1000));
+        assert_eq!(
+            log.last_success, None,
+            "a position is not an answer from the log"
+        );
 
-        let all = tracker.get_all();
-        assert_eq!(all[0].status, "degraded");
-        assert_eq!(all[0].current_index, 500);
-        assert_eq!(all[0].tree_size, 1000);
-        assert_eq!(all[0].total_errors, 3);
-        assert!(all[0].last_success.is_some(), "last_success should be set after update");
+        health.record_success(1);
+        let last_success = tracker.get_all()[0].last_success;
+        assert!(last_success.is_some());
+        for _ in 0..3 {
+            health.record_failure(6);
+        }
+        let log = tracker.get_all().remove(0);
+        assert_eq!((log.status.as_str(), log.total_errors), ("degraded", 3));
+
+        tracker.attach_health("https://ct.test/a", failed(4), Duration::from_secs(1));
+        let log = tracker.get_all().remove(0);
+        assert_eq!(log.status, "unhealthy");
+        assert_eq!(
+            log.last_success, last_success,
+            "kept when the watcher is started again"
+        );
+    }
+
+    /// Health of a watcher after `failures` failures, of which 2 degrade it and 4 are fatal.
+    fn failed(failures: u32) -> Arc<LogHealth> {
+        let health = LogHealth::new();
+        for _ in 0..failures {
+            health.record_failure(4);
+        }
+        Arc::new(health)
+    }
+
+    #[test]
+    fn a_log_silent_for_too_long_is_unhealthy_without_a_failure() {
+        let tracker = LogTracker::new();
+        tracker.register("A".to_string(), "https://a".to_string(), "op".to_string());
+        let start = tracker.logs.get("https://a").unwrap().registered_at;
+        let status_after = |secs| {
+            let log = tracker.logs.get("https://a").unwrap();
+            log.status_at(start + secs)
+        };
+        assert_eq!(status_after(SILENT_AFTER_SECS), HealthStatus::Healthy);
+        assert_eq!(status_after(SILENT_AFTER_SECS + 1), HealthStatus::Unhealthy);
+
+        // A log asked once an hour is not silent between two questions.
+        tracker.attach_health("https://a", failed(0), Duration::from_secs(3600));
+        assert_eq!(status_after(4 * 3600), HealthStatus::Healthy);
+        assert_eq!(status_after(9 * 3600), HealthStatus::Unhealthy);
     }
 
     #[test]
@@ -627,8 +707,8 @@ mod tests {
         tracker.register("D".to_string(), "https://d".to_string(), "op".to_string());
         tracker.register("U".to_string(), "https://u".to_string(), "op".to_string());
 
-        tracker.update("https://d", HealthStatus::Degraded, 0, 0, 0);
-        tracker.update("https://u", HealthStatus::Unhealthy, 0, 0, 0);
+        tracker.attach_health("https://d", failed(2), Duration::ZERO);
+        tracker.attach_health("https://u", failed(4), Duration::ZERO);
 
         let all = tracker.get_all();
         let mut statuses: Vec<&str> = all.iter().map(|l| l.status.as_str()).collect();
@@ -645,9 +725,9 @@ mod tests {
         tracker.register("U1".to_string(), "https://u1".to_string(), "op".to_string());
         tracker.register("U2".to_string(), "https://u2".to_string(), "op".to_string());
 
-        tracker.update("https://d1", HealthStatus::Degraded, 0, 0, 0);
-        tracker.update("https://u1", HealthStatus::Unhealthy, 0, 0, 0);
-        tracker.update("https://u2", HealthStatus::Unhealthy, 0, 0, 0);
+        tracker.attach_health("https://d1", failed(2), Duration::ZERO);
+        tracker.attach_health("https://u1", failed(4), Duration::ZERO);
+        tracker.attach_health("https://u2", failed(4), Duration::ZERO);
 
         let (h, d, u) = tracker.count_by_status();
         assert_eq!(h, 2, "should have 2 healthy logs");
