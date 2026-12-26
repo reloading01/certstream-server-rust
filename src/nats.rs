@@ -126,6 +126,11 @@ impl AckTracker {
         }
     }
 
+    /// The URL serves another log from here on, with indexes of its own.
+    pub fn forget(&self, log_url: &str) {
+        self.logs.lock().remove(log_url);
+    }
+
     /// An index JetStream has stored.
     pub fn record_ack(&self, log_url: &Arc<str>, index: u64) {
         self.settle(log_url, index);

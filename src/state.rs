@@ -51,6 +51,8 @@ pub struct StateManager {
     states: DashMap<String, LogState>,
     /// The key hash behind each URL, also of logs that have no record yet.
     log_ids: DashMap<String, String>,
+    /// Position and tree size of logs, by id, whose URL now serves another log.
+    displaced: DashMap<String, (u64, u64)>,
     dirty: AtomicBool,
     /// Held for a whole save. The last save before exit has to wait for one in
     /// progress, which the runtime would otherwise drop between two steps.
@@ -74,6 +76,7 @@ impl StateManager {
             file_path: file_path.clone(),
             states: DashMap::new(),
             log_ids: DashMap::new(),
+            displaced: DashMap::new(),
             dirty: AtomicBool::new(false),
             saving: tokio::sync::Mutex::new(()),
             ack_gate: arc_swap::ArcSwapOption::empty(),
@@ -167,15 +170,26 @@ impl StateManager {
     /// Tie a URL to its log. Positions are keyed by URL, so a log listed under
     /// a new one takes over the furthest position saved under its others.
     pub fn identify(&self, log_url: &str, log_id: &str) {
-        self.log_ids.insert(log_url.to_string(), log_id.to_string());
+        let position = |url: &str| {
+            let index = self.get_index(url)?;
+            Some((index, self.get_tree_size(url).unwrap_or(index)))
+        };
+        let before = self.log_ids.insert(log_url.to_string(), log_id.to_string());
+        if let Some(other) = before.filter(|before| before != log_id) {
+            if let Some(position) = position(log_url) {
+                self.displaced.insert(other, position);
+            }
+            self.states.remove(log_url);
+            if let Some(acks) = self.ack_gate.load().as_ref() {
+                acks.forget(log_url);
+            }
+        }
         let moved = self
             .log_ids
             .iter()
             .filter(|entry| entry.value() == log_id && entry.key() != log_url)
-            .filter_map(|entry| {
-                let index = self.get_index(entry.key())?;
-                Some((index, self.get_tree_size(entry.key()).unwrap_or(index)))
-            })
+            .filter_map(|entry| position(entry.key()))
+            .chain(self.displaced.get(log_id).map(|entry| *entry))
             .max();
         if let Some((index, tree_size)) = moved
             && self.get_index(log_url) < Some(index)
@@ -629,6 +643,26 @@ mod tests {
         second.identify("https://unseen.example", "id-c");
         assert_eq!(second.get_index("https://unseen.example"), None);
         cleanup_file(&path);
+    }
+
+    #[test]
+    fn a_log_does_not_inherit_the_position_of_the_one_before_it_at_its_address() {
+        for gated in [false, true] {
+            let manager = StateManager::new(None, StateRecovery::Fresh).unwrap();
+            manager.identify("https://a.example", "id-x");
+            manager.update_index("https://a.example", 1_000, 1_200);
+            if gated {
+                manager.gate_saves_on_acks(Arc::default());
+            }
+
+            manager.identify("https://a.example", "id-y");
+            assert_eq!(manager.get_index("https://a.example"), None);
+            assert_eq!(manager.get_tree_size("https://a.example"), None);
+
+            manager.identify("https://b.example", "id-x");
+            assert_eq!(manager.get_index("https://b.example"), Some(1_000));
+            assert_eq!(manager.get_tree_size("https://b.example"), Some(1_200));
+        }
     }
 
     /// An older release has to be able to read the file after a downgrade.
