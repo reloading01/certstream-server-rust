@@ -242,8 +242,8 @@ nats:
 
 # Custom RFC6962 logs can optionally set `expected_log_id`, `batch_size`, and/or
 # `poll_interval_ms`. For custom logs, `expected_log_id` declares the CT log ID
-# used for runtime identity/metrics and duplicate-log detection; it does not
-# replace a catalog-discovered source.
+# used for runtime identity/metrics and duplicate-log detection; the custom
+# entry is then read instead of the catalog's entry for the same log.
 custom_logs: []
 
 # Static CT logs (Sunlight / static-ct-api protocol). These are merged with logs
