@@ -2006,61 +2006,49 @@ mod tests {
         assert!(tracker.get_all().is_empty());
     }
 
-    /// The point of keying the pool: a refresh that re-lists a running log
-    /// must not spawn a second watcher for it, because restarting one would
-    /// throw away its in-memory position.
-    #[test]
-    fn a_relisted_log_is_not_spawned_again() {
-        let mut pool = WatcherPool::default();
-        let log = test_log("Argon", "https://ct.example.com/2026h1/", Some("abc123="));
-        running(&mut pool, &watcher_key(&log), &log.normalized_url(), false);
+    /// Restarting the watcher of a log that is still listed would throw away
+    /// its in-memory position.
+    #[tokio::test]
+    async fn a_relisted_log_is_not_spawned_again() {
+        let rig = Rig::new(&FakeNet::default(), "");
+        let log = test_log("Argon", "http://127.0.0.1:1/2026h1/", Some("abc123="));
+        assert_eq!(rig.reconcile(vec![log.clone()]), (1, 0));
+        let watcher = rig.watcher(&log);
 
-        let fresh: Vec<&ct::CtLog> = [&log]
-            .into_iter()
-            .filter(|l| !pool.running.contains_key(&watcher_key(l)))
-            .collect();
-
-        assert!(fresh.is_empty(), "an already-running log must be skipped");
-    }
-
-    /// Cancelling the process token must still stop watchers whose own token
-    /// is a child of it.
-    #[test]
-    fn a_child_token_is_cancelled_by_the_process_token() {
-        let process = CancellationToken::new();
-        let watcher = process.child_token();
+        assert_eq!(rig.reconcile(vec![log]), (0, 0));
         assert!(!watcher.is_cancelled());
-        process.cancel();
-        assert!(watcher.is_cancelled());
     }
 
-    /// …and cancelling one watcher must not touch its siblings or the parent.
-    #[test]
-    fn cancelling_one_child_token_leaves_the_others_alone() {
-        let process = CancellationToken::new();
-        let a = process.child_token();
-        let b = process.child_token();
-        a.cancel();
-        assert!(a.is_cancelled());
-        assert!(!b.is_cancelled());
-        assert!(!process.is_cancelled());
+    #[tokio::test]
+    async fn a_watcher_stops_with_the_process_or_on_its_own() {
+        let rig = Rig::new(&FakeNet::default(), "");
+        let kept = test_log("kept", "http://127.0.0.1:1/kept", None);
+        let dropped = test_log("dropped", "http://127.0.0.1:1/dropped", None);
+        rig.reconcile(vec![kept.clone(), dropped.clone()]);
+        let (kept_watcher, dropped_watcher) = (rig.watcher(&kept), rig.watcher(&dropped));
+
+        assert_eq!(rig.reconcile(vec![kept]), (0, 1));
+        assert!(dropped_watcher.is_cancelled());
+        assert!(!kept_watcher.is_cancelled());
+        assert!(!rig.ctx.shutdown.is_cancelled());
+
+        rig.ctx.shutdown.cancel();
+        assert!(kept_watcher.is_cancelled());
     }
 
-    /// `operator_limiters` is shared across refreshes so a log added later
-    /// lands in the same token bucket as its operator's existing logs —
-    /// otherwise a refresh would quietly double that operator's request rate.
-    #[test]
-    fn operator_limiters_are_reused_across_reconciles() {
-        let mut limiters: HashMap<String, ct::OperatorRateLimiter> = HashMap::new();
-        let make = || {
-            Arc::new(ct::OperatorLimiter::with_burst(
-                Duration::from_millis(500),
-                4,
-            ))
-        };
-        let first = limiters.entry("digicert".into()).or_insert_with(make).clone();
-        let second = limiters.entry("digicert".into()).or_insert_with(make).clone();
-        assert!(Arc::ptr_eq(&first, &second));
+    /// A log added later has to land in the bucket of its operator's running
+    /// logs, or a refresh would double that operator's request rate.
+    #[tokio::test]
+    async fn operator_limiters_are_reused_across_reconciles() {
+        let rig = Rig::new(&FakeNet::default(), "");
+        let limiter = || rig.pool.lock().operator_limiters["custom"].clone();
+        let first = test_log("first", "http://127.0.0.1:1/first", None);
+        let second = test_log("second", "http://127.0.0.1:1/second", None);
+        rig.reconcile(vec![first.clone()]);
+        let before = limiter();
+
+        assert_eq!(rig.reconcile(vec![first, second]), (1, 0));
+        assert!(Arc::ptr_eq(&before, &limiter()));
     }
 
     fn transport_with(operators: &[&str]) -> OperatorTransport {
@@ -2334,6 +2322,10 @@ mod tests {
         async fn two_refreshes(&self) {
             let target = self.net.hits("/usable.json") + 3;
             until(|| self.net.hits("/usable.json") >= target).await;
+        }
+
+        fn watcher(&self, log: &ct::CtLog) -> CancellationToken {
+            self.pool.lock().running[&watcher_key(log)].cancel.clone()
         }
 
         fn running(&self) -> Vec<String> {
