@@ -4,6 +4,7 @@ use crate::ct::normalize::{normalize_log_origin, normalize_operator, normalize_u
 use futures::future::join_all;
 use reqwest::Client;
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tracing::{info, warn};
@@ -27,11 +28,11 @@ struct Operator {
     /// Recognized-but-unused v3 fields. Captured explicitly so they do not trip
     /// the unknown-field counter.
     #[serde(default)]
-    email: Option<serde_json::Value>,
+    email: Option<IgnoredAny>,
     /// Genuinely unknown operator-level keys are captured and counted, never a
     /// parse crash.
     #[serde(flatten)]
-    _other: HashMap<String, serde_json::Value>,
+    _other: HashMap<String, IgnoredAny>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,13 +54,13 @@ struct RawCtLog {
     #[serde(default)]
     mmd: Option<u64>,
     #[serde(default)]
-    temporal_interval: Option<serde_json::Value>,
+    temporal_interval: Option<IgnoredAny>,
     #[serde(default)]
-    previous_operators: Option<serde_json::Value>,
+    previous_operators: Option<IgnoredAny>,
     #[serde(default)]
     log_type: Option<String>,
     #[serde(flatten)]
-    _other: HashMap<String, serde_json::Value>,
+    _other: HashMap<String, IgnoredAny>,
 }
 
 /// Schema for a static-ct-api / Sunlight log entry as it appears in Apple's
@@ -84,15 +85,15 @@ struct RawTiledLog {
     #[serde(default)]
     mmd: Option<u64>,
     #[serde(default)]
-    temporal_interval: Option<serde_json::Value>,
+    temporal_interval: Option<IgnoredAny>,
     #[serde(default)]
-    previous_operators: Option<serde_json::Value>,
+    previous_operators: Option<IgnoredAny>,
     #[serde(default)]
     log_type: Option<String>,
     #[serde(default)]
     tls_only: Option<bool>,
     #[serde(flatten)]
-    _other: HashMap<String, serde_json::Value>,
+    _other: HashMap<String, IgnoredAny>,
 }
 
 /// Mirror of the v3 log-list `state` object. Prod code only branches on
@@ -116,7 +117,7 @@ struct LogState {
     #[serde(default)]
     rejected: Option<StateInfo>,
     #[serde(flatten)]
-    _other: HashMap<String, serde_json::Value>,
+    _other: HashMap<String, IgnoredAny>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -453,7 +454,7 @@ fn named(description: String, url: &str) -> String {
 
 /// Count each unknown top-level key once, with the raw name in a WARN log (the
 /// forensic surface) but NEVER as a metric label (unbounded by construction).
-fn count_unknown_fields(source_name: &str, other: &HashMap<String, serde_json::Value>) {
+fn count_unknown_fields(source_name: &str, other: &HashMap<String, IgnoredAny>) {
     for key in other.keys() {
         metrics::counter!(
             "certstream_catalog_unknown_field_total",
@@ -1215,5 +1216,35 @@ mod tests {
     #[test]
     fn parse_list_malformed_yields_empty() {
         assert!(parse_list(b"not json at all", "test_source").is_empty());
+    }
+    /// Fields the runtime does not read are skipped at any depth: a hostile
+    /// list costs neither the stack nor the logs around such a field.
+    #[test]
+    fn unused_fields_are_skipped_however_deep_they_nest() {
+        let arrays = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        let mut raw = "1".to_string();
+        for _ in 0..8 {
+            let text = format!("{}{raw}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            raw = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        let parse = |operator: &str, log: &str| {
+            let json = format!(
+                r#"{{"operators":[{{"name":"Op","logs":[{{"url":"https://a.example","log_id":"a"{log}}}]{operator}}}]}}"#
+            );
+            parse_list(json.as_bytes(), "test_source").len()
+        };
+
+        for value in [&arrays, &raw] {
+            assert_eq!(parse(&format!(r#","email":{value}"#), ""), 1);
+            assert_eq!(parse("", &format!(r#","temporal_interval":{value}"#)), 1);
+            assert_eq!(parse("", &format!(r#","previous_operators":{value}"#)), 1);
+        }
+        assert_eq!(parse(&format!(r#","unknown":{raw}"#), ""), 1);
+        assert_eq!(parse("", &format!(r#","unknown":{raw}"#)), 1);
+        // Unknown fields are buffered for counting, so the parser's depth limit
+        // rejects the list instead.
+        assert_eq!(parse(&format!(r#","unknown":{arrays}"#), ""), 0);
     }
 }
