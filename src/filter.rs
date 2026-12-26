@@ -164,8 +164,9 @@ fn parse_terms(
 /// Lowercase, drop the root label's trailing dot, and drop a leading dot so
 /// `.example.com` and `example.com` are the same watchlist entry.
 fn normalize_domain(raw: &str) -> String {
-    raw.trim()
-        .trim_end_matches('.')
+    let name = raw.trim().trim_end_matches('.');
+    name.strip_prefix("*.")
+        .unwrap_or(name)
         .trim_start_matches('.')
         .to_lowercase()
 }
@@ -551,6 +552,13 @@ mod tests {
         ] {
             assert!(matches(&f, &leaf_with(&[name], "R10", "X")), "{name}");
         }
+    }
+
+    #[test]
+    fn a_wildcard_term_is_the_name_it_wildcards() {
+        let f = filter(Some("*.example.com"), None);
+        assert_eq!(f.key(), filter(Some("example.com"), None).key());
+        assert!(matches(&f, &leaf_with(&["www.example.com"], "R10", "X")));
     }
 
     /// A wildcard SAN covers the name it wildcards, so it belongs to that
