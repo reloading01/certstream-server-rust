@@ -17,7 +17,7 @@ use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, warn};
 
-use super::watcher::LogHealth;
+use super::watcher::{HealthStatus, LogHealth};
 use super::{
     CtLog, ParseOptions, WatcherContext, broadcast_cert, build_cached_cert,
     parse_certificate_with_options,
@@ -117,15 +117,15 @@ const MAX_ISSUER_CACHE_SIZE: usize = 10_000;
 /// re-fetching a deterministically broken issuer over the network.
 pub struct IssuerCache {
     cache: Cache<[u8; 32], Option<Arc<ChainCert>>>,
-    /// When a log answered with some other body than the issuer asked for.
-    mismatched: Cache<(String, [u8; 32]), Instant>,
+    /// When a log timed out on an issuer or answered with some other body.
+    not_served: Cache<(String, [u8; 32]), Instant>,
 }
 
 impl IssuerCache {
     pub fn new() -> Self {
         Self {
             cache: Cache::new(MAX_ISSUER_CACHE_SIZE),
-            mismatched: Cache::new(MAX_ISSUER_CACHE_SIZE),
+            not_served: Cache::new(MAX_ISSUER_CACHE_SIZE),
         }
     }
 
@@ -330,8 +330,16 @@ async fn check_tree_consistency(
     }
 
     let reader = Arc::clone(reader);
+    // A smaller tree is an older head if the anchor extends it. The anchor may
+    // also be a head the log never had, and then no proof can be read.
+    let went_back = new_size < old_size;
     let verdict = tokio::task::spawn_blocking(move || {
-        crate::ct::merkle::verify_consistency(&reader, old_size, old_root, new_size, new_root)
+        let (from, to) = if went_back {
+            ((new_size, new_root), (old_size, old_root))
+        } else {
+            ((old_size, old_root), (new_size, new_root))
+        };
+        crate::ct::merkle::verify_consistency(&reader, from.0, from.1, to.0, to.1)
     })
     .await
     .map_err(|e| format!("consistency check task failed: {e}"))?;
@@ -344,7 +352,9 @@ async fn check_tree_consistency(
                 "source_id" => source_id.to_string()
             )
             .increment(1);
-            *last = Some((new_size, new_root));
+            if !went_back {
+                *last = Some((new_size, new_root));
+            }
             Ok(())
         }
         // Could not read enough of the tree to decide. Near the head that is
@@ -792,9 +802,9 @@ fn partial_tile_read_to(
 /// An issuer is a few KB; one that takes longer than this holds up its tile.
 const ISSUER_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long a log that answered with the wrong body is not asked for that
-/// issuer again: a page served in its place tends to stay for more than a tile.
-const ISSUER_MISMATCH_RETRY: Duration = Duration::from_secs(60);
+/// How long a log that timed out or answered with the wrong body is not asked
+/// for that issuer again. Either tends to last for more than a tile.
+const ISSUER_RETRY: Duration = Duration::from_secs(60);
 
 /// Keyed on the raw fingerprint bytes, so a cache hit renders no hex string.
 /// Only on a cache miss do we compute the hex string for the HTTP URL.
@@ -818,8 +828,8 @@ pub async fn fetch_issuer(
     }
 
     let asked = (base_url.to_string(), *fingerprint);
-    let mismatched = cache.mismatched.get(&asked);
-    if mismatched.is_some_and(|at| at.elapsed() < ISSUER_MISMATCH_RETRY) {
+    let not_served = cache.not_served.get(&asked);
+    if not_served.is_some_and(|at| at.elapsed() < ISSUER_RETRY) {
         return None;
     }
 
@@ -850,7 +860,12 @@ pub async fn fetch_issuer(
             }
             return failed(resp.status().to_string());
         }
-        Err(e) => return failed(e.to_string()),
+        Err(e) => {
+            if e.is_timeout() {
+                cache.not_served.insert(asked, Instant::now());
+            }
+            return failed(e.to_string());
+        }
     };
     let bytes = match super::read_body(resp, super::MAX_SMALL_BODY_BYTES).await {
         Ok(bytes) => bytes,
@@ -858,7 +873,7 @@ pub async fn fetch_issuer(
     };
     if Sha256::digest(&bytes).as_slice() != fingerprint {
         warn!(url = %url, "log served something else than the issuer asked for");
-        cache.mismatched.insert(asked, Instant::now());
+        cache.not_served.insert(asked, Instant::now());
         return failed("body does not match its fingerprint".into());
     }
     let Some(leaf) = parse_certificate_with_options(&bytes, parse_opts) else {
@@ -1643,8 +1658,17 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                 // A partial tile of a log known to serve names may just be deleted.
                 super::FetchOutcome::Http(status, _)
                     if want_names
-                        && matches!(status.as_u16(), 403 | 404 | 410)
-                        && (serves_names_tiles.is_none() || entries_in_tile == 256) =>
+                        && match serves_names_tiles {
+                            // A 5xx may pass, unless it keeps coming back.
+                            None => {
+                                status.as_u16() != 429
+                                    && (status.is_client_error()
+                                        || health.status() != HealthStatus::Healthy)
+                            }
+                            Some(_) => {
+                                matches!(status.as_u16(), 403 | 404 | 410) && entries_in_tile == 256
+                            }
+                        } =>
                 {
                     info!(
                         log = %log.description,

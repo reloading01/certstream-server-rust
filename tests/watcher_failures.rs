@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::Duration;
 
 use axum::Router;
@@ -482,6 +483,27 @@ async fn a_range_too_slow_for_the_timeout_is_asked_for_in_smaller_parts() {
     watch.reaches(4096, 1200).await;
 }
 
+/// The log grows by 300 entries a second and drops every 25th request.
+#[tokio::test(start_paused = true)]
+async fn timeouts_that_are_not_about_the_size_do_not_shrink_the_requests() {
+    let log = FakeLog::start(|host| {
+        let asked = AtomicU64::new(1);
+        move |at, path: &str| match path {
+            "/ct/v1/get-sth" => Kind::Rfc6962.head(&host, 300 * at as u64),
+            _ => {
+                let (_, reply) = entries(path, "AAAA");
+                let hangs = asked.fetch_add(1, SeqCst) % 25 == 0;
+                reply.after(Duration::from_secs(if hangs { 3600 } else { 0 }))
+            }
+        }
+    })
+    .await;
+    let watch = Watch::start(Kind::Rfc6962, &log, Some(0), CtLogConfig::default());
+    secs(1800).await;
+    let behind = 300 * 1800 - watch.index();
+    assert!(behind < 300 * 120, "{behind} entries behind");
+}
+
 #[tokio::test(start_paused = true)]
 async fn full_verification_still_reads_a_log_without_checkpoints() {
     let log = FakeLog::start(|host| {
@@ -555,6 +577,18 @@ async fn one_wrong_head_does_not_stop_a_log() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_wrong_first_head_does_not_stop_a_consistency_check() {
+    let size = |at| if at < 90.0 { 1024 } else { 1536 };
+    let log = log_with_one_wrong_head(Kind::StaticCt, size).await;
+    let config = CtLogConfig {
+        merkle_verification: MerkleVerification::Consistency,
+        ..CtLogConfig::default()
+    };
+    let watch = Watch::start(Kind::StaticCt, &log, Some(512), config);
+    watch.reaches(1536, 600).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_start_taken_from_a_wrong_head_is_corrected() {
     for kind in [Kind::Rfc6962, Kind::StaticCt] {
         let log = log_with_one_wrong_head(kind, |_| 1024).await;
@@ -602,6 +636,10 @@ async fn an_unusable_names_tile_falls_back_to_the_data_tiles() {
         (403, "", 0),
         (403, "", 3),
         (410, "", 0),
+        (400, "", 0),
+        (401, "", 0),
+        (500, "", 0),
+        (503, "", 0),
         (200, "<html>no such object</html>", 0),
     ] {
         let names = names.clone();
@@ -706,8 +744,8 @@ async fn an_issuer_that_hangs_does_not_hold_a_tile_for_the_request_timeout() {
     .await;
     let watch = Watch::start(Kind::StaticCt, &log, Some(0), CtLogConfig::default());
     let read_after = watch.reaches(1024, 300).await;
-    assert!(read_after < 25.0, "4 tiles took {read_after:.0} s");
-    assert_eq!(log.times("/issuer/").len(), 4);
+    assert!(read_after < 10.0, "4 tiles took {read_after:.0} s");
+    assert_eq!(log.times("/issuer/").len(), 1);
 }
 
 fn self_signed(name: &str) -> Vec<u8> {

@@ -392,6 +392,7 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
     // size; follows the server's page size (see `adapt_window`).
     let mut effective_batch: u64 = config.batch_size.max(1);
     let mut full_streak: u32 = 0;
+    let mut timed_out_at: Option<u64> = None;
     let mut boundary = PageBoundary::default();
     // Submission time of the newest entry read, for `max_catchup_lag_secs`.
     let mut newest_read: Option<f64> = None;
@@ -723,7 +724,16 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                     super::FetchOutcome::Net(e) => {
                         health.record_failure(config.unhealthy_threshold);
                         debug!(log = %log.description, error = %e, "failed to fetch entries");
-                        if e.asked_too_much() {
+                        // One timeout says little about the size; the same range
+                        // timing out again does.
+                        let too_much = match e {
+                            super::FetchError::TooLarge(_) => true,
+                            _ => {
+                                e.asked_too_much()
+                                    && timed_out_at.replace(batch_start) == Some(batch_start)
+                            }
+                        };
+                        if too_much {
                             let half = (end - batch_start).div_ceil(2);
                             effective_batch = effective_batch.min(half.max(MIN_PAGE_BOUNDARY));
                             full_streak = 0;
