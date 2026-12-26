@@ -80,6 +80,7 @@ All settings are optional. Environment variables override YAML values, and YAML 
 | `ws://host:8080/full-stream` | Full data with DER and chain |
 | `ws://host:8080/domains-only` | Domain names only |
 | `http://host:8080/sse` | SSE, when enabled (`?stream=full` or `?stream=domains`) |
+| `/latest.json`, `/example.json` | The latest 25 certificates, a sample message |
 | `/health`, `/health/deep`, `/metrics` | Health checks and Prometheus metrics |
 | `/api/stats`, `/api/logs`, `/api/cert/{hash}` | REST API, when enabled |
 
