@@ -292,7 +292,14 @@ async fn main() {
     // boot is a startup failure the operator sees, not a silent fallback to a
     // non-durable server.
     let nats_sink = if config.nats.enabled {
-        match nats::start(&config.nats, shutdown_token.clone()).await {
+        let started = tokio::select! {
+            started = nats::start(&config.nats, shutdown_token.clone()) => started,
+            _ = shutdown_token.cancelled() => {
+                info!("server stopped before NATS was ready");
+                return;
+            }
+        };
+        match started {
             Ok(sink) => {
                 state_manager.gate_saves_on_acks(sink.acks.clone());
                 info!("state saves now follow NATS acknowledgements");
@@ -413,15 +420,21 @@ async fn main() {
 
         let pool = Arc::new(parking_lot::Mutex::new(WatcherPool::default()));
         let catalogs = catalog_registry();
-        let (rfc_count, static_count, complete) = discover_and_spawn(
+        let discovery = discover_and_spawn(
             &config,
             &log_tracker,
             &watcher_ctx,
             &transport,
             &pool,
             &catalogs,
-        )
-        .await;
+        );
+        let (rfc_count, static_count, complete) = tokio::select! {
+            found = discovery => found,
+            _ = shutdown_token.cancelled() => {
+                info!("server stopped before the CT log lists were read");
+                return;
+            }
+        };
 
         if rfc_count == 0 && static_count == 0 {
             error!("no CT log watchers were started — refusing to run with zero sources");

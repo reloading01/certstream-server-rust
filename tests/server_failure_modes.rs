@@ -111,6 +111,47 @@ fn occupied_port_no_panic() {
     );
 }
 
+/// A signal that arrives while the catalogs do not answer. Every request goes
+/// to a proxy that accepts connections and says nothing.
+#[test]
+#[cfg(unix)]
+fn a_signal_during_discovery_stops_the_server() {
+    let dir = empty_dir("stop-in-discovery");
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+
+    let mut child = server(&dir)
+        .env("CERTSTREAM_PORT", "1")
+        .env("ALL_PROXY", &proxy_url)
+        .env("HTTPS_PROXY", &proxy_url)
+        .env("HTTP_PROXY", &proxy_url)
+        .env("NO_PROXY", "")
+        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn");
+    // The first catalog request shows that discovery is waiting.
+    let _request = proxy.accept().unwrap();
+    let pid = child.id().to_string();
+    assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break Some(status);
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    let status = status.expect("still running 5 s after SIGTERM");
+    assert_eq!(status.code(), Some(0));
+}
+
 /// `--validate-config` output, stdout and stderr together, and the exit code.
 fn validate(dir: &Path, env: &[(&str, &str)]) -> (Option<i32>, String) {
     let out = server(dir)
