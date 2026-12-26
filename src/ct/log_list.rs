@@ -297,9 +297,9 @@ pub fn operator_interval_ms(config: &CtLogConfig, operator: &str) -> u64 {
 /// Check local log overrides against discovered catalog identity.
 ///
 /// A local override that declares an expected CT log ID and matches a discovered
-/// log must agree on the non-replaceable identity fields: transport, normalized
-/// fetch URL, and — when the override explicitly declares one — the checkpoint
-/// `log_origin`. An override that omits `log_origin` (deriving it) is not checked,
+/// log must agree on the non-replaceable identity fields: transport and — when the
+/// override explicitly declares one — the checkpoint `log_origin`. Another fetch
+/// URL is only warned about: the log ID says it is the same log. An override that omits `log_origin` (deriving it) is not checked,
 /// so the common `mon.*` monitoring vs `log.*` submission split never false-flags;
 /// but an explicitly declared origin that contradicts the signed catalog's
 /// submission origin for the same log ID is a conflict, since the origin is the
@@ -340,10 +340,12 @@ pub fn local_override_conflicts(discovered: &[CtLog], overrides: &[CtLog]) -> Ve
         let override_url = normalize_url(&override_log.url);
         let discovered_url = normalize_url(&discovered_log.url);
         if override_url != discovered_url {
-            conflicts.push(format!(
-                "override '{}' expected CT log ID {id} url '{override_url}' disagrees with discovered url '{discovered_url}'",
-                override_log.description
-            ));
+            warn!(
+                log = %override_log.description,
+                url = %override_url,
+                catalog_url = %discovered_url,
+                "the catalog has another address for a log in static_logs; using the static_logs entry"
+            );
         }
 
         // Only check the origin when the override explicitly declares one; a
@@ -902,12 +904,10 @@ mod tests {
             "a matching override must not conflict"
         );
 
-        let mut bad_url = make_test_log("bad-url", "https://other.example.com/log", None);
-        bad_url.log_type = LogType::StaticCt;
-        bad_url.log_id = Some("logid-x".to_string());
-        assert!(
-            !local_override_conflicts(std::slice::from_ref(&discovered), &[bad_url]).is_empty()
-        );
+        let mut moved = make_test_log("moved", "https://other.example.com/log", None);
+        moved.log_type = LogType::StaticCt;
+        moved.log_id = Some("logid-x".to_string());
+        assert!(local_override_conflicts(std::slice::from_ref(&discovered), &[moved]).is_empty());
 
         let mut bad_type = make_test_log("bad-type", "https://mon.example.com/log", None);
         bad_type.log_type = LogType::Rfc6962;

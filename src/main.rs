@@ -2582,6 +2582,41 @@ mod tests {
         assert_eq!(operator("mine"), operator("a"), "they share a rate limit");
     }
 
+    /// The catalog's address for a log may be dead or change at any time; the one
+    /// in `static_logs` is read instead, and only that one.
+    #[tokio::test]
+    async fn a_static_log_keeps_its_address_when_the_catalog_has_another() {
+        let net = FakeNet::start().await;
+        let listed_at = |path: &str, more: &[(&str, String)]| {
+            let mut list: serde_json::Value = serde_json::from_str(&FakeNet::list(more)).unwrap();
+            list["operators"][0]["tiled_logs"] = serde_json::json!([{
+                "description": "listed",
+                "monitoring_url": net.url(path),
+                "submission_url": "https://log.example/t",
+                "log_id": "id-t",
+            }]);
+            list.to_string()
+        };
+        net.sign("usable", listed_at("dead", &[]));
+        let yaml = format!(
+            "static_logs: [{{name: mine, url: '{}', expected_log_id: id-t}}]",
+            net.url("mirror")
+        );
+        let rig = Rig::new(&net, &yaml);
+        assert_eq!(resolved_url(&rig, "id-t").await, Some(net.url("mirror")));
+        assert_eq!(rig.boot().await, (0, 1));
+        assert!(rig.complete.get());
+
+        net.sign("usable", listed_at("moved", &[("a", net.url("a"))]));
+        rig.refresh_every(REFRESH);
+        until(|| rig.running() == ["a", "mine"]).await;
+        until(|| net.hits("/mirror/checkpoint") > 0).await;
+        assert_eq!(
+            net.hits("/dead/checkpoint") + net.hits("/moved/checkpoint"),
+            0
+        );
+    }
+
     /// The pace a new watcher of `log` gets, on the paused clock.
     async fn request_interval(rig: &Rig, log: ct::CtLog) -> Duration {
         let operator = ct::normalize_operator(&log.operator);
