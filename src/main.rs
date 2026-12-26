@@ -9,6 +9,7 @@ mod filter;
 mod health;
 mod hot_reload;
 mod lag_policy;
+mod listener;
 mod memstats;
 mod middleware;
 mod nats;
@@ -533,11 +534,8 @@ async fn main() {
     let addr = SocketAddr::from((host, port));
     info!(address = %addr, "starting server");
 
-    let served = if has_tls && let Some((cert, key)) = tls_cert.zip(tls_key) {
-        run_tls_server(addr, app, cert, key, shutdown_token.clone()).await
-    } else {
-        run_plain_server(addr, app, shutdown_token.clone()).await
-    };
+    let tls = if has_tls { tls_cert.zip(tls_key) } else { None };
+    let served = run_server(addr, app, tls, shutdown_token.clone()).await;
     if let Err(e) = &served {
         error!(error = %e, "server failed");
         eprintln!("Server failed: {e}");
@@ -1608,54 +1606,34 @@ fn build_router(protocols: &config::ProtocolConfig, config: &Config, deps: Route
     ))
 }
 
-async fn run_tls_server(
+async fn run_server(
     addr: SocketAddr,
     app: Router,
-    cert: String,
-    key: String,
+    tls_files: Option<(String, String)>,
     shutdown_token: CancellationToken,
 ) -> std::io::Result<()> {
-    let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
+    let tls = match tls_files {
+        Some((cert, key)) => {
+            let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
+                .await
+                .map_err(|e| {
+                    std::io::Error::other(format!("cannot load TLS files {cert} and {key}: {e}"))
+                })?;
+            tokio::spawn(tls::reload_when_files_change(
+                config.clone(),
+                cert,
+                key,
+                Duration::from_secs(60),
+                shutdown_token.clone(),
+            ));
+            Some(config)
+        }
+        None => None,
+    };
+    let listener = tokio::net::TcpListener::bind(addr)
         .await
-        .map_err(|e| std::io::Error::other(format!("cannot load TLS files {cert} and {key}: {e}")))?;
-
-    tokio::spawn(tls::reload_when_files_change(
-        tls_config.clone(),
-        cert,
-        key,
-        Duration::from_secs(60),
-        shutdown_token.clone(),
-    ));
-
-    let handle = axum_server::Handle::new();
-    let shutdown_handle = handle.clone();
-    tokio::spawn(async move {
-        shutdown_token.cancelled().await;
-        info!("shutting down TLS server");
-        shutdown_handle.graceful_shutdown(Some(Duration::from_secs(30)));
-    });
-
-    axum_server::bind_rustls(addr, tls_config)
-        .handle(handle)
-        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
-        .await
-}
-
-async fn run_plain_server(
-    addr: SocketAddr,
-    app: Router,
-    shutdown_token: CancellationToken,
-) -> std::io::Result<()> {
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        shutdown_token.cancelled().await;
-        info!("shutting down HTTP server");
-    })
-    .await
+        .map_err(|e| std::io::Error::other(format!("cannot listen on {addr}: {e}")))?;
+    listener::serve(listener, app, tls, listener::Limits::for_this_process(), shutdown_token).await
 }
 
 async fn handler_404() -> impl IntoResponse {
