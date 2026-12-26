@@ -128,10 +128,11 @@ ct_log:
   static_ct_enabled: true
   # Per-operator outbound request interval. default_operator_rate_limit_ms
   # applies to any operator absent from operator_rate_limits. It is the
-  # fastest an operator is asked, one budget shared by all of that operator's
-  # logs. An operator that answers 429 is slowed from there (by a quarter per
-  # answer, up to one second) and sped up again once it stays quiet, so the
-  # value only needs raising to hold a particular operator to a gentler pace.
+  # fastest an operator is asked for entries, one budget shared by all of that
+  # operator's logs; asking for a log's current size does not count. An
+  # operator that answers 429 is slowed from there (by a quarter per answer, up
+  # to one second) and sped up again once it stays quiet, so the value only
+  # needs raising to hold a particular operator to a gentler pace.
   # The default holds Cloudflare to 125 ms (8 requests a second): it blocks
   # an IP for a minute after 100 requests in 10 seconds, and the slowdown
   # after a 429 comes too late to avoid that. Setting the map replaces the

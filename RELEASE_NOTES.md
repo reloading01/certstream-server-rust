@@ -16,7 +16,7 @@ A valid config file and the state file work unchanged. Check these before you sw
 
 **Configuration**
 
-- Run `certstream-server-rust --validate-config` with the new binary and the service's environment. These now stop startup instead of being ignored: a config file that is broken or unreadable, an environment value that does not parse, auth without a usable token, half a TLS pair, an unknown log level (`warning`; the name is `warn`), and zero or NaN where the server needs a number. Unknown YAML keys, `CERTSTREAM_*` variables and arguments only log a warning.
+- Run `certstream-server-rust --validate-config` with the new binary and the service's environment. These now stop startup instead of being ignored: a config file that is broken or unreadable, an environment value that does not parse, auth without a usable token, half a TLS pair, an unknown log level (`warning`; the name is `warn`), a `host` that is not an IP address or `localhost`, an invalid `auth.header_name` or `nats.subject_prefix`, and zero or NaN where the server needs a number. Unknown YAML keys, `CERTSTREAM_*` variables and arguments only log a warning.
 - The systemd unit runs as a dynamic user, so `/etc/certstream/config.yaml` has to be readable by others. A deb upgrade leaves `/etc/default/certstream-server-rust` at mode 644; if it holds a token, run `sudo chmod 640` on it.
 - `1`, `yes` and `on` count as true. They were ignored before, so a forgotten `CERTSTREAM_SSE_ENABLED=1` turns SSE on.
 - `CERTSTREAM_HOST=localhost` listens on 127.0.0.1 only. It used to listen on every interface.
@@ -26,15 +26,15 @@ A valid config file and the state file work unchanged. Check these before you sw
 
 **Docker**
 
-- The container runs as user 65534 in `/app`. A state volume or directory written by an earlier image belongs to root: the server resumes from it but cannot save, and logs `failed to write temp state file ... Permission denied`. Hand it over once:
+- The container runs as user 65534 in `/app`. A state volume or directory written by an earlier image belongs to root: the server cannot save to it and logs `failed to write temp state file ... Permission denied`, and cannot resume from it if only root may read it. Hand it over once:
 
 ```bash
 docker run --rm --user 0 -v <volume>:/data ghcr.io/reloading01/certstream-server-rust:1.8.0 chown -R 65534:65534 /data
 ```
 
-- That user must also be able to read a mounted TLS key. `--user 0 -w /` restores the old behaviour.
+- That user must also be able to read a mounted TLS key. Relative paths, such as `state_file: data/state.json`, now start at `/app` instead of `/`; write them out in full. `--user 0 -w /` restores the old behaviour.
 - Configs mounted at `/app/config.yaml`, `/config.yaml` and `/etc/certstream/config.yaml` are all read. The first one was ignored before.
-- docker-compose.yml no longer overrides `config.yaml`, so SSE is off unless you enable it, and `HOST` is not used. A port set in the YAML file has to be given as `PORT` too. Grafana and Prometheus listen on 127.0.0.1; if `.env` has an address in `PROMETHEUS_PORT` or `GRAFANA_PORT`, keep only the port.
+- docker-compose.yml no longer overrides `config.yaml`, so SSE is off unless you enable it, and `HOST` is not used. A port set in the YAML file has to be given as `PORT` too, and `state_file` in it has no effect because compose sets its own. Grafana and Prometheus listen on 127.0.0.1; if `.env` has an address in `PROMETHEUS_PORT` or `GRAFANA_PORT`, keep only the port.
 - Compose keeps state on a named volume. The old one kept it inside the container, so move it before the first start of the new version, or the logs start near their heads:
 
 ```bash
