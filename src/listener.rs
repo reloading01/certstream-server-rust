@@ -101,6 +101,7 @@ pub async fn serve(
         .header_read_timeout(limits.next_request);
     http.http2()
         .timer(TokioTimer::new())
+        .max_concurrent_streams(32)
         .keep_alive_interval(limits.next_request);
 
     let drained = tokio::spawn(async move {
@@ -515,6 +516,24 @@ mod tests {
             }
         };
         timeout(Duration::from_secs(2), answer_pings).await.is_ok()
+    }
+
+    /// Each stream can hold a whole response the client does not take, and
+    /// hyper allows 200 of them.
+    #[tokio::test]
+    async fn an_http2_client_is_told_a_low_stream_limit() {
+        let server = Running::start(None, limits()).await;
+        let mut client = server.send(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await;
+        let mut head = [0; 9];
+        client.read_exact(&mut head).await.unwrap();
+        assert_eq!(head[3], 4, "not a SETTINGS frame");
+        let mut settings = vec![0; head[2] as usize];
+        client.read_exact(&mut settings).await.unwrap();
+        let streams = settings
+            .chunks(6)
+            .find(|s| s[..2] == [0, 3])
+            .map(|s| u32::from_be_bytes(s[2..].try_into().unwrap()));
+        assert!(streams.is_some_and(|n| n <= 32), "{streams:?}");
     }
 
     #[tokio::test]
