@@ -456,8 +456,18 @@ enum DeflateSync {
     /// New connection. What it skips was published before it could follow.
     Joining,
     Synced,
-    /// It lost messages, and loses more until the next reset.
-    Lost,
+    /// It lost messages, and skips more until the next reset. Holds how many
+    /// it skipped, reported together at the reset.
+    Lost(u64),
+}
+
+impl DeflateSync {
+    fn skipped(&self) -> u64 {
+        match self {
+            Self::Lost(skipped) => *skipped,
+            Self::Joining | Self::Synced => 0,
+        }
+    }
 }
 
 /// The outcome of waiting on a [`Feed`].
@@ -505,6 +515,7 @@ impl Feed {
             Self::Deflate { seat, sync } => match seat.rx.recv().await {
                 Ok(msg) => {
                     if msg.boundary {
+                        step.lost = sync.skipped();
                         *sync = DeflateSync::Synced;
                     }
                     let payload = msg.payload(stream_type.format());
@@ -512,12 +523,12 @@ impl Feed {
                         _ if payload.is_empty() => {}
                         DeflateSync::Joining => {}
                         DeflateSync::Synced => step.send = Some(compressed_text(payload.clone())),
-                        DeflateSync::Lost => step.lost = 1,
+                        DeflateSync::Lost(skipped) => *skipped += 1,
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    *sync = DeflateSync::Lost;
-                    step.lost = n;
+                    step.lost = n + sync.skipped();
+                    *sync = DeflateSync::Lost(0);
                 }
                 Err(broadcast::error::RecvError::Closed) => step.closed = true,
             },
@@ -777,11 +788,12 @@ mod tests {
     }
 
     /// After its own lag a compressed connection also skips what comes before
-    /// the next compressor reset. Those messages are lost like the others.
+    /// the next compressor reset. Those messages are lost like the others, and
+    /// are reported together rather than one by one.
     #[tokio::test]
     async fn messages_skipped_while_resyncing_are_reported_as_lost() {
         let (tx, _rx) = broadcast::channel(1024);
-        let hub = DeflateHub::new(tx.clone(), 4);
+        let hub = DeflateHub::new(tx.clone(), 64);
         let mut feed = Feed::Deflate { seat: hub.subscribe(deflate::Format::Lite), sync: DeflateSync::Joining };
         let publish = |count: usize| {
             for _ in 0..count {
@@ -798,17 +810,24 @@ mod tests {
 
         publish(1);
         assert!(feed.next(StreamType::Lite).await.send.is_some());
-        // Ten through a channel of four, all before the next reset.
-        publish(10);
-        let mut lost = 0;
-        while lost < 10 {
+        // 100 through a channel of 64, all before the next reset.
+        publish(100);
+        let mut reported = Vec::new();
+        loop {
             let step = timeout(Duration::from_secs(1), feed.next(StreamType::Lite))
                 .await
-                .unwrap_or_else(|_| panic!("10 messages were lost, {lost} reported"));
-            assert!(step.send.is_none());
-            lost += step.lost;
+                .unwrap_or_else(|_| panic!("no reset, {reported:?} reported"));
+            if step.lost > 0 {
+                reported.push(step.lost);
+                if reported.len() == 1 {
+                    publish(28);
+                }
+            }
+            if step.send.is_some() {
+                break;
+            }
         }
-        assert_eq!(lost, 10);
+        assert_eq!(reported, [36, deflate::EPOCH - 1 - 36]);
     }
 
     /// The failed-upgrade path. axum's `on_upgrade` drops the callback
