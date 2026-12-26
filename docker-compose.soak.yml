@@ -4,6 +4,9 @@
 # with the API, SSE, rate limit and auth enabled, state_file set to
 # /var/lib/certstream/state.json, and the token soak/run-matrix.sh sends.
 #
+# The image runs as uid 65534, which has to own the state directory:
+#   mkdir -p soak-state && sudo chown 65534:65534 soak-state
+#
 # Usage: docker compose -f docker-compose.yml -f docker-compose.soak.yml up -d
 
 services:
