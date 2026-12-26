@@ -1020,8 +1020,10 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
     // its verified-tile cache survives across checkpoints; the previous
     // checkpoint is held in memory only, so consistency checking starts from
     // the first checkpoint of this process rather than from a stored root.
+    // Without a checkpoint there is no signed root to check against.
     let merkle_mode = config.merkle_verification;
-    let tile_reader = merkle_mode.checks_consistency().then(|| {
+    let has_root = log.tree_size_source != TreeSizeSource::GetSth;
+    let tile_reader = (has_root && merkle_mode.checks_consistency()).then(|| {
         Arc::new(crate::ct::merkle::HttpTileReader::new(
             &base_url,
             client.clone(),

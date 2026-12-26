@@ -11,7 +11,7 @@ use axum::extract::{Request, State};
 use axum::http::Response;
 use certstream_server_rust::api::{CertificateCache, LogStatus, LogTracker, ServerStats};
 use certstream_server_rust::config::{
-    CtLogConfig, CustomCtLog, StateRecovery, StaticCtLog, StreamConfig,
+    CtLogConfig, CustomCtLog, MerkleVerification, StateRecovery, StaticCtLog, StreamConfig,
 };
 use certstream_server_rust::ct::static_ct::{IssuerCache, run_static_ct_watcher};
 use certstream_server_rust::ct::watcher::run_watcher_with_cache;
@@ -443,6 +443,29 @@ async fn an_error_page_that_parses_is_not_a_head() {
     .await;
     let watch = Watch::start(Kind::Rfc6962, &log, None, CtLogConfig::default());
     watch.reaches(500, 10).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn full_verification_still_reads_a_log_without_checkpoints() {
+    let log = FakeLog::start(|host| {
+        move |_, path: &str| match path {
+            "/ct/v1/get-sth" => Kind::Rfc6962.head(&host, 512),
+            _ if path.starts_with("/tile/data/") => Reply::ok(data_tile(256, 4)),
+            _ => Reply::status(404),
+        }
+    })
+    .await;
+    let watch = Watch::start_with(
+        Kind::StaticCt,
+        &log,
+        Some(0),
+        CtLogConfig {
+            merkle_verification: MerkleVerification::Full,
+            ..CtLogConfig::default()
+        },
+        serde_json::json!({ "tree_size_source": "get_sth" }),
+    );
+    watch.reaches(512, 10).await;
 }
 
 #[tokio::test(start_paused = true)]
