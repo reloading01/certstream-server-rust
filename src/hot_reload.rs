@@ -105,6 +105,7 @@ fn load_hot_reloadable_config(
     current: &HotReloadableConfig,
 ) -> Option<HotReloadableConfig> {
     use serde::Deserialize;
+    use serde_yaml::Value;
 
     #[derive(Deserialize, Default)]
     struct PartialConfig {
@@ -130,6 +131,12 @@ fn load_hot_reloadable_config(
                 rate_limit: cfg.rate_limit.unwrap_or_else(|| current.rate_limit.clone()),
                 auth: cfg.auth.unwrap_or_else(|| current.auth.clone()),
             };
+            // A tokens list alone must not open a server that had auth on.
+            if config.auth.enabled != current.auth.enabled
+                && serde_yaml::from_str::<Value>(content).is_ok_and(|y| y["auth"]["enabled"].is_null())
+            {
+                config.auth.enabled = current.auth.enabled;
+            }
             let errors = resolve_access(
                 &mut config.connection_limit,
                 &mut config.rate_limit,
@@ -219,6 +226,19 @@ auth:
     fn test_load_invalid_yaml() {
         let result = load_hot_reloadable_config(":::not: [valid yaml", &make_default_config());
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn tokens_alone_leave_auth_as_it_was() {
+        for enabled in [true, false] {
+            let mut current = make_default_config();
+            current.auth.enabled = enabled;
+            current.auth.tokens = vec!["old".to_string()];
+            let load = |yaml: &str| load_hot_reloadable_config(yaml, &current).unwrap().auth;
+            let auth = load("auth: {tokens: [new]}\n");
+            assert_eq!((auth.enabled, auth.tokens), (enabled, vec!["new".to_string()]));
+            assert!(!load("auth: {enabled: false, tokens: [new]}\n").enabled);
+        }
     }
 
     #[test]
