@@ -557,3 +557,20 @@ async fn an_oversized_client_frame_is_refused_from_its_header() {
             .unwrap();
     assert!(closed, "a 10 MB frame must be refused before it is received");
 }
+
+/// A client that closes properly is owed a Close frame back. Without one its
+/// library reports an abnormal closure (1006).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_close_is_answered_with_a_close() {
+    let h = Harness::start().await;
+    let mut sock = connect(h.addr, &ws_request(h.addr));
+    assert!(read_response_head(&mut sock).starts_with("HTTP/1.1 101"));
+
+    sock.write_all(&[0x88, 0x82, 0, 0, 0, 0, 0x03, 0xE8]).unwrap();
+    let (received, closed) =
+        tokio::task::spawn_blocking(move || read_until_end(&mut sock, Duration::from_secs(3)))
+            .await
+            .unwrap();
+    assert!(closed);
+    assert!(received.ends_with(&[0x88, 0x02, 0x03, 0xE8]), "got {received:?}");
+}

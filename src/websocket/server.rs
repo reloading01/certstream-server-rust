@@ -649,7 +649,12 @@ async fn handle_socket(
                         send_with_deadline(&mut sender, too_big, WRITE_TIMEOUT).await;
                         break;
                     }
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                    Some(Ok(Message::Close(_))) => {
+                        // tungstenite has queued the reply; flushing sends it.
+                        let _ = timeout(WRITE_TIMEOUT, sender.flush()).await;
+                        break;
+                    }
+                    Some(Err(_)) | None => {
                         break;
                     }
                     _ => {}
