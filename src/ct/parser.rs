@@ -11,8 +11,11 @@ use std::sync::Arc;
 use x509_parser::asn1_rs::{Any, Tag};
 use x509_parser::der_parser::oid;
 use x509_parser::extensions::ParsedExtension;
-use x509_parser::oid_registry::Oid;
+use x509_parser::oid_registry::{
+    OID_HASH_SHA1, OID_NIST_HASH_SHA256, OID_NIST_HASH_SHA384, OID_NIST_HASH_SHA512, Oid,
+};
 use x509_parser::prelude::*;
+use x509_parser::signature_algorithm::SignatureAlgorithm;
 
 use crate::models::{ChainCert, DomainList, Extensions, LeafCert, Subject};
 
@@ -32,7 +35,7 @@ const OID_SHA1_RSA: Oid<'static> = oid!(1.2.840.113549.1.1.5);
 const OID_SHA256_RSA: Oid<'static> = oid!(1.2.840.113549.1.1.11);
 const OID_SHA384_RSA: Oid<'static> = oid!(1.2.840.113549.1.1.12);
 const OID_SHA512_RSA: Oid<'static> = oid!(1.2.840.113549.1.1.13);
-const OID_SHA256_RSA_PSS: Oid<'static> = oid!(1.2.840.113549.1.1.10);
+const OID_RSA_PSS: Oid<'static> = oid!(1.2.840.113549.1.1.10);
 const OID_DSA_SHA1: Oid<'static> = oid!(1.2.840.10040.4.3);
 const OID_DSA_SHA256: Oid<'static> = oid!(2.16.840.1.101.3.4.3.2);
 const OID_ECDSA_SHA1: Oid<'static> = oid!(1.2.840.10045.4.1);
@@ -616,8 +619,8 @@ fn parse_signature_algorithm(cert: &X509Certificate) -> &'static str {
         "sha512, rsa"
     } else if oid == &OID_SHA1_RSA {
         "sha1, rsa"
-    } else if oid == &OID_SHA256_RSA_PSS {
-        "sha256, rsa-pss"
+    } else if oid == &OID_RSA_PSS {
+        parse_rsa_pss_hash(&cert.signature_algorithm)
     } else if oid == &OID_ECDSA_SHA384 {
         "ecdsa, sha384"
     } else if oid == &OID_ECDSA_SHA512 {
@@ -634,6 +637,25 @@ fn parse_signature_algorithm(cert: &X509Certificate) -> &'static str {
         "dsa, sha256"
     } else if oid == &OID_ED25519 {
         "ed25519"
+    } else {
+        "unknown"
+    }
+}
+
+/// One OID covers every RSASSA-PSS signature; the hash is in the parameters.
+fn parse_rsa_pss_hash(algorithm: &AlgorithmIdentifier) -> &'static str {
+    let Ok(SignatureAlgorithm::RSASSA_PSS(params)) = SignatureAlgorithm::try_from(algorithm) else {
+        return "unknown";
+    };
+    let hash = params.hash_algorithm_oid();
+    if hash == &OID_NIST_HASH_SHA256 {
+        "sha256, rsa-pss"
+    } else if hash == &OID_NIST_HASH_SHA384 {
+        "sha384, rsa-pss"
+    } else if hash == &OID_NIST_HASH_SHA512 {
+        "sha512, rsa-pss"
+    } else if hash == &OID_HASH_SHA1 {
+        "sha1, rsa-pss"
     } else {
         "unknown"
     }
@@ -835,6 +857,30 @@ mod tests {
                 "{tag:#x} {malformed:x?}"
             );
         }
+    }
+
+    #[test]
+    fn rsa_pss_reports_the_hash_from_its_parameters() {
+        let signature_algorithm = |parameters: &[u8]| {
+            let oid = der(0x06, b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a");
+            let algorithm = der(0x30, &[&oid, parameters].concat());
+            let name = [COMMON_NAME, &der(0x0c, b"a.test")].concat();
+            let cert = parse_certificate(&raw_cert(&algorithm, &name, &[]), false).unwrap();
+            cert.signature_algorithm
+        };
+        let hash = |oid: &[u8]| {
+            let algorithm = der(0x30, &[der(0x06, oid), der(0x05, &[])].concat());
+            der(0x30, &der(0xa0, &algorithm))
+        };
+
+        let sha2 = |n| [b"\x60\x86\x48\x01\x65\x03\x04\x02".as_slice(), &[n]].concat();
+        assert_eq!(signature_algorithm(&hash(&sha2(1))), "sha256, rsa-pss");
+        assert_eq!(signature_algorithm(&hash(&sha2(2))), "sha384, rsa-pss");
+        assert_eq!(signature_algorithm(&hash(&sha2(3))), "sha512, rsa-pss");
+        // RFC 4055: an omitted hash means SHA-1.
+        assert_eq!(signature_algorithm(&der(0x30, &[])), "sha1, rsa-pss");
+        assert_eq!(signature_algorithm(&hash(b"\x2a\x03")), "unknown");
+        assert_eq!(signature_algorithm(&[]), "unknown");
     }
 
     #[test]
