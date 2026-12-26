@@ -288,7 +288,7 @@ pub async fn start(
     cancel: CancellationToken,
 ) -> Result<NatsSink, async_nats::Error> {
     let (connection, connected) = watch::channel(true);
-    let client = async_nats::ConnectOptions::new()
+    let mut options = async_nats::ConnectOptions::new()
         .name(concat!(
             "certstream-server-rust/",
             env!("CARGO_PKG_VERSION")
@@ -307,9 +307,11 @@ pub async fn start(
                 }
             }
             std::future::ready(())
-        })
-        .connect(&config.url)
-        .await?;
+        });
+    if let (Some(username), Some(password)) = (&config.username, &config.password) {
+        options = options.user_and_password(username.clone(), password.clone());
+    }
+    let client = options.connect(&config.url).await?;
     let mut context = jetstream::new(client);
 
     let stream_config = jetstream::stream::Config {

@@ -236,6 +236,8 @@ hot_reload:
 nats:
   enabled: false
   url: "nats://127.0.0.1:4222"
+  username: null              # set both when the broker asks for a login; one in the url is ignored
+  password: null
   stream: "CERTSTREAM"
   subject_prefix: "certstream"
   max_bytes: 8589934592       # the stream refuses new records at this size

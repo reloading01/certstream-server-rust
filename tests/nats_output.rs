@@ -50,6 +50,8 @@ struct Broker {
     /// Answer publishes with a store error that is not one of its limits.
     store_error: Mutex<Option<Value>>,
     ack_delay_ms: AtomicU64,
+    /// Refuse a CONNECT that does not carry this user and password.
+    login: Mutex<Option<(&'static str, &'static str)>>,
     connections: Mutex<Vec<TcpStream>>,
 }
 
@@ -187,6 +189,17 @@ impl Broker {
             }
             let words: Vec<&str> = line.split_whitespace().collect();
             match words.as_slice() {
+                ["CONNECT", ..] => {
+                    let options: Value =
+                        serde_json::from_str(line.strip_prefix("CONNECT ").unwrap()).unwrap();
+                    if let Some((user, pass)) = *self.login.lock()
+                        && (options["user"] != user || options["pass"] != pass)
+                    {
+                        let refusal = "-ERR 'Authorization Violation'\r\n".into();
+                        let _ = tx.send((Instant::now(), refusal));
+                        return;
+                    }
+                }
                 ["PING"] => drop(tx.send((Instant::now(), "PONG\r\n".into()))),
                 ["SUB", subject, .., sid] => subs.push((subject.to_string(), sid.to_string())),
                 [verb @ ("PUB" | "HPUB"), subject, reply, sizes @ ..] => {
@@ -566,6 +579,36 @@ async fn a_stream_that_captures_other_logs_only_costs_the_records_not_the_feed()
         "{errors:?}"
     );
     watch.task.abort();
+}
+
+#[tokio::test]
+async fn a_broker_with_a_login_takes_records_before_and_after_a_reconnect() {
+    let (broker, config) = Broker::start(1 << 20);
+    *broker.login.lock() = Some(("ct", "p:@ss, word"));
+    let with = |username: Option<&str>, password: Option<&str>| NatsConfig {
+        username: username.map(Into::into),
+        password: password.map(Into::into),
+        ..config.clone()
+    };
+    for refused in [with(None, None), with(Some("ct"), Some("other"))] {
+        let error = match nats::start(&refused, CancellationToken::new()).await {
+            Ok(_) => panic!("started"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("authorization violation"), "{error}");
+    }
+
+    let config = with(Some("ct"), Some("p:@ss, word"));
+    let sink = nats::start(&config, CancellationToken::new())
+        .await
+        .unwrap();
+    sink.acks.resume_at(LOG, 0);
+    assert!(sink.publish(record(0, 100)).await);
+    assert!(until(SOON, || sink.acks.acked_index(LOG) == Some(1)).await);
+    broker.drop_connections();
+    assert!(sink.publish(record(1, 100)).await);
+    assert!(until(SOON, || sink.acks.acked_index(LOG) == Some(2)).await);
+    assert_eq!(broker.stored_ids(), ids(0..2));
 }
 
 /// The position would move past every record without one being stored.

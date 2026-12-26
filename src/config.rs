@@ -1098,6 +1098,10 @@ pub struct NatsConfig {
     pub enabled: bool,
     #[serde(default = "default_nats_url")]
     pub url: String,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
     #[serde(default = "default_nats_stream")]
     pub stream: String,
     /// Records are published to `<prefix>.<operator>.<log>`, so a consumer can
@@ -1133,6 +1137,8 @@ impl Default for NatsConfig {
         Self {
             enabled: false,
             url: default_nats_url(),
+            username: None,
+            password: None,
             stream: default_nats_stream(),
             subject_prefix: default_nats_subject_prefix(),
             max_bytes: default_nats_max_bytes(),
@@ -1497,6 +1503,8 @@ impl Config {
         let mut nats = yaml_config.nats.unwrap_or_default();
         env.set_flag(&mut nats.enabled, "CERTSTREAM_NATS_ENABLED");
         env.set(&mut nats.url, "CERTSTREAM_NATS_URL");
+        env.set_some(&mut nats.username, "CERTSTREAM_NATS_USERNAME");
+        env.set_some(&mut nats.password, "CERTSTREAM_NATS_PASSWORD");
         env.set(&mut nats.stream, "CERTSTREAM_NATS_STREAM");
         env.set(&mut nats.subject_prefix, "CERTSTREAM_NATS_SUBJECT_PREFIX");
         env.set(&mut nats.max_bytes, "CERTSTREAM_NATS_MAX_BYTES");
@@ -1700,6 +1708,12 @@ impl Config {
                     .to_string(),
             });
         }
+        if self.nats.enabled && self.nats.username.is_some() != self.nats.password.is_some() {
+            errors.push(ConfigValidationError {
+                field: "nats.username".to_string(),
+                message: "Must be set together with nats.password".to_string(),
+            });
+        }
 
         if let Some(ua) = self.ct_log.user_agent_override()
             && reqwest::header::HeaderValue::try_from(ua).is_err()
@@ -1895,6 +1909,38 @@ mod tests {
         ] {
             assert!(config.validate().is_err());
         }
+    }
+
+    #[test]
+    fn nats_credentials_come_in_pairs_from_yaml_and_the_environment() {
+        let login = |yaml: &str, env: &[(&'static str, &str)]| {
+            let config = load_with("nats-login", yaml, env);
+            let valid = config.validate().is_ok();
+            (config.nats.username, config.nats.password, valid)
+        };
+        let some = |s: &str| Some(s.to_string());
+        let user = ("CERTSTREAM_NATS_USERNAME", "env-user");
+        let password = ("CERTSTREAM_NATS_PASSWORD", "env, pass:@");
+
+        // Only digits, the way a generated password can be written unquoted.
+        let both = "nats: {enabled: true, username: ct, password: 0123}\n";
+        assert_eq!(login(both, &[]), (some("ct"), some("0123"), true));
+        assert_eq!(
+            login(both, &[user, password]),
+            (some("env-user"), some("env, pass:@"), true)
+        );
+
+        let user_only = "nats: {enabled: true, username: ct}\n";
+        assert_eq!(login(user_only, &[]), (some("ct"), None, false));
+        assert_eq!(
+            login(user_only, &[password]),
+            (some("ct"), some("env, pass:@"), true)
+        );
+        assert_eq!(
+            login("nats: {enabled: true}\n", &[password]),
+            (None, some("env, pass:@"), false)
+        );
+        assert_eq!(login("nats: {enabled: true}\n", &[]), (None, None, true));
     }
 
     #[test]
