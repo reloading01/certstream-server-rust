@@ -10,7 +10,7 @@ A certificate with a non-ASCII name could silence all `?domain=` subscribers unt
 
 These issues are fixed. New metrics also track when each log last responded and how many certificates it processed.
 
-**Performance:** Around 30% less CPU per certificate, measured against 98,560 entries from a local CT log in Docker.
+**Performance:** Around 30% less CPU per certificate, measured against 98,560 entries from a local test log in Docker.
 
 | CPU time per entry | v1.7.7 | v1.8.0 |
 | --- | --- | --- |
@@ -65,7 +65,7 @@ docker compose up --build --no-start && docker compose cp state.json certstream-
 - Per-IP limits group IPv6 addresses by /64. With `trusted_proxies` configured, account limit headers are accepted only from those proxies.
 - Domain filters match both Unicode and ASCII representations of internationalized names. `*.example.com` also matches `example.com`.
 - Connections close after 30 seconds without a request, 180 seconds of inactivity or 60 seconds without reading a response. Quiet streams remain open.
-- On Linux, connections are capped at 7/8 of the open file limit. HTTP/2 connections support up to 32 concurrent requests.
+- On Linux, connections are capped below the open file limit, with an eighth of it (at most 1,024) kept in reserve. HTTP/2 connections support up to 32 concurrent requests.
 - `/latest.json`, `/full-stream/` and `/domains-only/` now behave like the original server.
 - `signature_algorithm` reports the actual RSA-PSS hash instead of always reporting SHA-256.
 
@@ -108,7 +108,7 @@ Previously, failed windows could be skipped with exit code 0. Logs now go to std
 | Metric | Description |
 | --- | --- |
 | `certstream_ct_log_last_success_timestamp_seconds` | Last successful response per log, as Unix time. 0 if none. |
-| `certstream_certificates_processed_total` | Certificates processed per log, even without subscribers. |
+| `certstream_certificates_processed_total` | New certificates per log, duplicates excluded, even without subscribers. |
 | `certstream_ws_connections_v2` | Active v2 clients. |
 | `certstream_ws_resume_buffer_bytes` | Resume buffer memory usage. |
 | `certstream_sockets_rejected` | Connections rejected at the open file limit. |
