@@ -47,7 +47,7 @@ struct Broker {
     /// Swallow publishes: neither store nor answer them.
     hold: AtomicBool,
     /// Answer publishes with a store error that is not one of its limits.
-    store_closed: AtomicBool,
+    store_error: Mutex<Option<Value>>,
     ack_delay_ms: AtomicU64,
     connections: Mutex<Vec<TcpStream>>,
 }
@@ -141,9 +141,8 @@ impl Broker {
         if self.hold.load(SeqCst) {
             return None;
         }
-        if self.store_closed.load(SeqCst) {
-            return Some(Some(json!({"error": {"code": 503, "err_code": 10077,
-                "description": "store is closed"}})));
+        if let Some(error) = &*self.store_error.lock() {
+            return Some(Some(json!({"error": error})));
         }
         let mut stored = self.stored.lock();
         let used: usize = stored.iter().map(|(_, _, payload)| payload.len()).sum();
@@ -756,7 +755,8 @@ async fn an_unanswering_broker_is_retried_in_order_without_a_line_per_record() {
 #[tokio::test]
 async fn a_store_error_that_is_not_a_limit_is_retried() {
     let (broker, config) = Broker::start(1 << 20);
-    broker.store_closed.store(true, SeqCst);
+    *broker.store_error.lock() =
+        Some(json!({"code": 503, "err_code": 10077, "description": "store is closed"}));
     let sink = nats::start(&config, CancellationToken::new())
         .await
         .unwrap();
@@ -765,9 +765,49 @@ async fn a_store_error_that_is_not_a_limit_is_retried() {
         sink.publish(record(i, 100)).await;
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
-    broker.store_closed.store(false, SeqCst);
+    *broker.store_error.lock() = None;
     assert!(until(SOON, || sink.acks.acked_index(LOG) == Some(10)).await);
     assert_eq!(broker.stored_ids(), ids(0..10));
+}
+
+/// A stream cannot be unsealed, so waiting would hold the feed up for good.
+#[tokio::test]
+async fn a_sealed_stream_costs_the_records_not_the_feed() {
+    let (broker, config) = Broker::start(1 << 20);
+    *broker.store_error.lock() = Some(json!({"code": 400, "err_code": 10109,
+        "description": "invalid operation on sealed stream"}));
+    let sink = nats::start(&config, CancellationToken::new())
+        .await
+        .unwrap();
+    sink.acks.resume_at(LOG, 0);
+    for i in 0..10 {
+        sink.publish(record(i, 100)).await;
+    }
+    assert!(until(SOON, || sink.acks.acked_index(LOG) == Some(10)).await);
+}
+
+#[tokio::test]
+async fn losses_right_before_the_shutdown_are_logged_too() {
+    let seen = observe();
+    let (broker, config) = Broker::start(1 << 20);
+    *broker.store_error.lock() =
+        Some(json!({"code": 503, "err_code": 10077, "description": "maximum bytes exceeded"}));
+    let cancel = CancellationToken::new();
+    let sink = nats::start(&config, cancel.clone()).await.unwrap();
+    sink.acks.resume_at(LOG, 0);
+    sink.publish(record(0, 100)).await;
+    assert!(until(SOON, || !seen.lines("ERROR").is_empty()).await);
+    for i in 1..50 {
+        sink.publish(record(i, 100)).await;
+    }
+    assert!(until(SOON, || sink.acks.acked_index(LOG) == Some(50)).await);
+    cancel.cancel();
+
+    let logged = || -> u64 {
+        let lost = |line: &String| line.split_once("lost=")?.1.split(' ').next()?.parse::<u64>().ok();
+        seen.lines("ERROR").iter().filter_map(lost).sum()
+    };
+    assert!(until(SOON, || logged() == 50).await, "{}", logged());
 }
 
 /// Acknowledgements in flight are lost with the connection; waiting out

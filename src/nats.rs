@@ -203,19 +203,23 @@ impl Losses {
     }
 
     async fn report(&self, cancel: CancellationToken) {
-        while !cancel.is_cancelled() {
+        loop {
             tokio::select! {
                 _ = cancel.cancelled() => {}
                 _ = self.wake.notified() => {}
             }
+            let stopping = cancel.is_cancelled();
             let (lost, last_msg_id, reason) = std::mem::take(&mut *self.unreported.lock());
             if lost > 0 {
                 error!(
                     lost,
                     last_msg_id,
                     reason,
-                    "records lost to the NATS output; they are not in the stream and will not be sent again"
+                    "records lost to the NATS output; they will not be sent again"
                 );
+            }
+            if stopping {
+                return;
             }
             tokio::select! {
                 _ = cancel.cancelled() => {}
@@ -606,7 +610,8 @@ impl From<PublishError> for Unstored {
             Some(
                 ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM
                 | ErrorCode::INSUFFICIENT_RESOURCES
-                | ErrorCode::ACCOUNT_RESOURCES_EXCEEDED,
+                | ErrorCode::ACCOUNT_RESOURCES_EXCEEDED
+                | ErrorCode::STREAM_SEALED,
             ) => true,
             _ => error.kind() == PublishErrorKind::MaxPayloadExceeded,
         };
