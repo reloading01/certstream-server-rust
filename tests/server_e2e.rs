@@ -245,6 +245,39 @@ async fn a_separate_watch_file_applies_from_the_start() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `connection_limit` is off here, and so counts nothing.
+#[tokio::test]
+async fn both_status_pages_count_the_open_streams() {
+    let dir = empty_dir("open-streams");
+    let yaml = "protocols: {api: true, sse: true}\nstreams: {v2: true}\n";
+    std::fs::write(dir.join("config.yaml"), yaml).unwrap();
+    let server = Server::start(&dir, &[]).await;
+    let addr = server.base.strip_prefix("http://").unwrap();
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (_lite, _) = tokio_tungstenite::client_async(format!("ws://{addr}/"), tcp)
+        .await
+        .unwrap();
+    let _sse = server.client.get(format!("{}/sse", server.base)).send().await;
+
+    let page = async |path: &str| {
+        let response = server.client.get(format!("{}{path}", server.base));
+        response.send().await.unwrap().text().await.unwrap()
+    };
+    let start = Instant::now();
+    loop {
+        let deep: serde_json::Value =
+            serde_json::from_str(&page("/health/deep").await).unwrap();
+        let stats: serde_json::Value = serde_json::from_str(&page("/api/stats").await).unwrap();
+        let counts = (&deep["active_connections"], &stats["connections"]["total"]);
+        if counts == (&2.into(), &2.into()) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "{counts:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The process may only exit once every client has its Close frame.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg(unix)]

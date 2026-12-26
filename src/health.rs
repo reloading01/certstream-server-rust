@@ -5,14 +5,14 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::api::LogTracker;
-use crate::middleware::ConnectionLimiter;
+use crate::websocket::AppState;
 use crate::models::{
     CertificateData, CertificateMessage, ChainCert, Extensions, LeafCert, Source, Subject,
 };
 
 pub struct HealthState {
     pub log_tracker: Arc<LogTracker>,
-    pub limiter: Arc<ConnectionLimiter>,
+    pub streams: Arc<AppState>,
     pub started_at: std::time::Instant,
 }
 
@@ -36,7 +36,7 @@ pub async fn deep_health(
 ) -> (StatusCode, Json<DeepHealthResponse>) {
     let (healthy, degraded, unhealthy) = state.log_tracker.count_by_status();
     let total = healthy + degraded + unhealthy;
-    let connections = state.limiter.current_connections() as u64;
+    let connections = state.streams.open_streams();
     let uptime = state.started_at.elapsed().as_secs();
 
     let status = if unhealthy > total / 2 {
@@ -169,6 +169,21 @@ mod tests {
     use super::*;
     use crate::ct::watcher::LogHealth;
 
+    fn streams() -> Arc<AppState> {
+        let (tx, _) = tokio::sync::broadcast::channel(1);
+        Arc::new(AppState {
+            connections: Default::default(),
+            limiter: crate::middleware::ConnectionLimiter::new(Default::default(), None),
+            streams: Default::default(),
+            stats: Default::default(),
+            filters: crate::filter::FilterHub::new(tx.clone()),
+            deflate: crate::deflate::DeflateHub::new(tx.clone(), 1),
+            shutdown: Default::default(),
+            resume: None,
+            tx,
+        })
+    }
+
     /// `/health/deep` with `dead` of `total` logs unable to answer.
     async fn deep_health_with(dead: usize, total: usize) -> (StatusCode, &'static str) {
         let tracker = LogTracker::new();
@@ -183,7 +198,7 @@ mod tests {
         }
         let state = Arc::new(HealthState {
             log_tracker: Arc::new(tracker),
-            limiter: ConnectionLimiter::new(Default::default(), None),
+            streams: streams(),
             started_at: std::time::Instant::now(),
         });
         let (code, body) = deep_health(State(state)).await;

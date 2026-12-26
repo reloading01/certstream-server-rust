@@ -404,8 +404,7 @@ pub async fn handle_stats(State(state): State<Arc<ApiState>>) -> Json<StatsRespo
     Json(StatsResponse {
         uptime_seconds: state.stats.uptime_seconds(),
         connections: ConnectionStats {
-            total: state.ws_state.connections.total()
-                + crate::sse::sse_connection_count(),
+            total: state.ws_state.open_streams(),
             websocket: state.ws_state.connections.total(),
             sse: crate::sse::sse_connection_count(),
         },
@@ -741,6 +740,7 @@ mod tests {
         }
         Arc::new(health)
     }
+
     #[test]
     fn the_gauges_follow_the_last_answer_and_end_with_the_log() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -793,7 +793,6 @@ mod tests {
             assert_eq!(gauge(LAST_SUCCESS, "B"), 0.0);
         });
     }
-
 
     #[test]
     fn a_log_silent_for_too_long_is_unhealthy_without_a_failure() {

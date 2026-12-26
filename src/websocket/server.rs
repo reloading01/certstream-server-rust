@@ -116,6 +116,11 @@ pub struct FilterParams {
 }
 
 impl AppState {
+    /// WebSocket and SSE clients connected right now.
+    pub fn open_streams(&self) -> u64 {
+        self.connections.total() + crate::sse::sse_connection_count()
+    }
+
     /// Resolve the query into a subscription: the unfiltered firehose when no
     /// filter terms were given, otherwise a seat in that filter's group.
     pub fn subscribe_filtered(
@@ -135,6 +140,7 @@ pub struct ConnectionCounter {
     full: AtomicU64,
     lite: AtomicU64,
     domains: AtomicU64,
+    v2: AtomicU64,
     /// Every WebSocket task, so shutdown can wait for the last frames. They
     /// outlive the HTTP connection they were upgraded from.
     pub tasks: TaskTracker,
@@ -150,7 +156,8 @@ impl ConnectionCounter {
         match stream_type {
             StreamType::Full => self.full.fetch_add(1, Ordering::Relaxed),
             StreamType::Lite => self.lite.fetch_add(1, Ordering::Relaxed),
-            StreamType::DomainsOnly | StreamType::V2 => self.domains.fetch_add(1, Ordering::Relaxed),
+            StreamType::DomainsOnly => self.domains.fetch_add(1, Ordering::Relaxed),
+            StreamType::V2 => self.v2.fetch_add(1, Ordering::Relaxed),
         };
         self.update_metrics();
     }
@@ -160,26 +167,26 @@ impl ConnectionCounter {
         match stream_type {
             StreamType::Full => self.full.fetch_sub(1, Ordering::Relaxed),
             StreamType::Lite => self.lite.fetch_sub(1, Ordering::Relaxed),
-            StreamType::DomainsOnly | StreamType::V2 => self.domains.fetch_sub(1, Ordering::Relaxed),
+            StreamType::DomainsOnly => self.domains.fetch_sub(1, Ordering::Relaxed),
+            StreamType::V2 => self.v2.fetch_sub(1, Ordering::Relaxed),
         };
         self.update_metrics();
     }
 
     #[inline]
     fn update_metrics(&self) {
-        let total = self.full.load(Ordering::Relaxed)
-            + self.lite.load(Ordering::Relaxed)
-            + self.domains.load(Ordering::Relaxed);
-        metrics::gauge!("certstream_ws_connections_total").set(total as f64);
+        metrics::gauge!("certstream_ws_connections_total").set(self.total() as f64);
         metrics::gauge!("certstream_ws_connections_full").set(self.full.load(Ordering::Relaxed) as f64);
         metrics::gauge!("certstream_ws_connections_lite").set(self.lite.load(Ordering::Relaxed) as f64);
         metrics::gauge!("certstream_ws_connections_domains").set(self.domains.load(Ordering::Relaxed) as f64);
+        metrics::gauge!("certstream_ws_connections_v2").set(self.v2.load(Ordering::Relaxed) as f64);
     }
 
     pub fn total(&self) -> u64 {
         self.full.load(Ordering::Relaxed)
             + self.lite.load(Ordering::Relaxed)
             + self.domains.load(Ordering::Relaxed)
+            + self.v2.load(Ordering::Relaxed)
     }
 }
 

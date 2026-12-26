@@ -1469,7 +1469,7 @@ fn build_router(protocols: &config::ProtocolConfig, config: &Config, deps: Route
     if protocols.health {
         let health_state = Arc::new(HealthState {
             log_tracker: log_tracker.clone(),
-            limiter: connection_limiter.clone(),
+            streams: state.clone(),
             started_at,
         });
         public_app = public_app

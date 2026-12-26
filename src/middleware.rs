@@ -328,6 +328,8 @@ impl ConnectionLimiter {
         });
     }
 
+    /// Slots taken, which is none while the limit is off.
+    #[allow(dead_code)]
     pub fn current_connections(&self) -> u32 {
         self.total_connections.load(Ordering::Relaxed)
     }
