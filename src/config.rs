@@ -1661,6 +1661,17 @@ impl Config {
                 message: "Fetch concurrency must be between 1 and 16".to_string(),
             });
         }
+        let is_token = |token: &str| {
+            !token.is_empty() && !token.contains(|c: char| c.is_whitespace() || "*>".contains(c))
+        };
+        if self.nats.enabled && !self.nats.subject_prefix.split('.').all(is_token) {
+            errors.push(ConfigValidationError {
+                field: "nats.subject_prefix".to_string(),
+                message: "Must be words separated by single dots, without spaces, `*` or `>`"
+                    .to_string(),
+            });
+        }
+
         if let Some(ua) = self.ct_log.user_agent_override()
             && reqwest::header::HeaderValue::try_from(ua).is_err()
         {
@@ -2176,6 +2187,29 @@ port: 9090
             ..test_config()
         };
         assert!(!config.has_tls());
+    }
+
+    #[test]
+    fn a_nats_prefix_that_makes_a_bad_subject_is_refused() {
+        for (prefix, valid) in [
+            ("certstream", true),
+            ("ct.prod-1", true),
+            ("", false),
+            ("certstream.", false),
+            (".ct", false),
+            ("ct..prod", false),
+            ("certstream.>", false),
+            ("certstream.*", false),
+            ("ct prod", false),
+        ] {
+            let yaml = format!("nats: {{enabled: true, subject_prefix: '{prefix}'}}");
+            let errors = Config::from_yaml(&yaml).validate().err().unwrap_or_default();
+            assert_eq!(
+                errors.iter().all(|e| e.field != "nats.subject_prefix"),
+                valid,
+                "{prefix}: {errors:?}"
+            );
+        }
     }
 
     #[test]

@@ -532,12 +532,12 @@ async fn a_stream_that_only_captures_the_default_prefix_keeps_receiving() {
 }
 
 #[tokio::test]
-async fn a_stream_that_does_not_capture_the_subjects_costs_the_records_not_the_feed() {
+async fn a_stream_that_captures_other_logs_only_costs_the_records_not_the_feed() {
     let seen = observe();
     let (broker, config) = Broker::start(1 << 20);
-    broker.add_stream("CERTSTREAM", json!({"subjects": ["orders.>"]}));
+    broker.add_stream("CERTSTREAM", json!({"subjects": ["ct.google.>"]}));
     // Somebody else's stream: nothing may land here either.
-    broker.add_stream("OTHER", json!({"subjects": ["ct.>"]}));
+    broker.add_stream("OTHER", json!({"subjects": ["ct.custom.>"]}));
     let url = fake_ct(512).await;
     let config = NatsConfig {
         subject_prefix: "ct".into(),
@@ -554,8 +554,30 @@ async fn a_stream_that_does_not_capture_the_subjects_costs_the_records_not_the_f
     assert_eq!(sink.acks.acked_index(&url), Some(512));
     assert_eq!(seen.counter("certstream_nats_dropped_total"), 512);
     let errors = seen.lines("ERROR");
-    assert!(errors.iter().any(|l| l.contains("orders.>")), "{errors:?}");
+    assert!(
+        errors.iter().any(|l| l.contains("ct.google.>")),
+        "{errors:?}"
+    );
     watch.task.abort();
+}
+
+/// The position would move past every record without one being stored.
+#[tokio::test]
+async fn a_stream_that_captures_none_of_the_subjects_stops_the_start() {
+    let (broker, config) = Broker::start(1 << 20);
+    broker.add_stream("CERTSTREAM", json!({"subjects": ["orders.>", "*.eu.>"]}));
+    let config = NatsConfig {
+        subject_prefix: "ct.prod".into(),
+        ..config
+    };
+    let error = match nats::start(&config, CancellationToken::new()).await {
+        Ok(_) => panic!("started"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("orders.>") && error.contains("ct.prod.>"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -681,10 +703,7 @@ async fn a_record_refused_by_a_stopped_publisher_stays_unsettled() {
             index += 1;
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        assert!(
-            sink.acks.acked_index(LOG) <= Some(index),
-            "the refused record was settled"
-        );
+        assert_eq!(sink.acks.pending(), 0, "record {index} was settled");
     }
 }
 

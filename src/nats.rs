@@ -333,6 +333,14 @@ pub async fn start(
         config.subject_prefix.as_str()
     };
 
+    if !subjects.iter().any(|s| overlaps(s, subject_prefix)) {
+        return Err(format!(
+            "stream {} captures {subjects:?} and would store nothing from {subject_prefix}.>; add that to its subjects or set nats.stream to the stream that has it",
+            config.stream
+        )
+        .into());
+    }
+
     let (tx, rx) = mpsc::channel(config.queue_depth);
     // Zero is a real answer here, so it has to show before the first loss.
     metrics::counter!("certstream_nats_dropped_total").increment(0);
@@ -367,6 +375,15 @@ pub async fn start(
 /// Where records went before `subject_prefix` was honoured. A stream that
 /// captures only this keeps receiving them.
 const FORMER_PREFIX: &str = "certstream";
+
+/// Whether `pattern` captures any subject under `prefix`.
+fn overlaps(pattern: &str, prefix: &str) -> bool {
+    pattern
+        .split('.')
+        .zip(prefix.split('.'))
+        .take_while(|(token, _)| *token != ">")
+        .all(|(token, literal)| token == "*" || token == literal)
+}
 
 /// Whether a stream with these subjects stores what is published to `subject`.
 /// A `*` in `subject` stands for any token, so only a wildcard captures it.
