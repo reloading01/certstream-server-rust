@@ -149,19 +149,25 @@ impl Encoder {
 /// One message as a permessage-deflate payload: the input followed by a sync
 /// flush, minus the `00 00 ff ff` tail RFC 7692 has the sender drop.
 fn deflate(c: &mut Compress, input: &[u8]) -> Bytes {
+    const FLUSHED: [u8; 4] = [0, 0, 0xff, 0xff];
     let mut out = Vec::with_capacity(input.len() / 2 + 64);
     let start = c.total_in();
     loop {
         let consumed = (c.total_in() - start) as usize;
         c.compress_vec(&input[consumed..], &mut out, FlushCompress::Sync)
             .expect("in-memory deflate cannot fail");
-        if (c.total_in() - start) as usize == input.len() && out.len() < out.capacity() {
+        let full = out.len() == out.capacity();
+        // Having taken all input does not mean having written it: after a full
+        // buffer the next call may only bring out the block it was writing.
+        let taken = (c.total_in() - start) as usize == input.len();
+        if taken && !full && out.ends_with(&FLUSHED) {
             break;
         }
-        out.reserve(out.capacity().max(64));
+        if full {
+            out.reserve(out.capacity());
+        }
     }
-    debug_assert!(out.ends_with(&[0, 0, 0xff, 0xff]));
-    out.truncate(out.len() - 4);
+    out.truncate(out.len() - FLUSHED.len());
     Bytes::from(out)
 }
 
@@ -303,6 +309,27 @@ mod tests {
             out.reserve(out.capacity());
         }
         String::from_utf8(out).unwrap()
+    }
+
+    /// A block of the compressor ends after 31 KB of input that does not
+    /// compress. Messages a little longer than that fill the output buffer
+    /// with the block while their own end still waits inside the compressor.
+    #[test]
+    fn large_incompressible_messages_survive() {
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            char::from(b'0' + (seed % 75) as u8)
+        };
+        let mut compressor = Compress::new(Compression::default(), false);
+        let mut decompressor = Decompress::new(false);
+        for extra in (0..260).step_by(2) {
+            let text: String = (0..31_744 + extra).map(|_| noise()).collect();
+            let sent = deflate(&mut compressor, text.as_bytes());
+            assert_eq!(inflate(&mut decompressor, &sent), text, "{extra} over");
+        }
     }
 
     /// On a server that reads one small log a whole epoch can take hours.
