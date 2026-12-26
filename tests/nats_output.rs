@@ -566,7 +566,7 @@ async fn a_stream_that_captures_other_logs_only_costs_the_records_not_the_feed()
 #[tokio::test]
 async fn a_stream_that_captures_none_of_the_subjects_stops_the_start() {
     let (broker, config) = Broker::start(1 << 20);
-    broker.add_stream("CERTSTREAM", json!({"subjects": ["orders.>", "*.eu.>"]}));
+    broker.add_stream("CERTSTREAM", json!({"subjects": ["orders.>", "*.eu.>", "ct.prod", "ct.prod.*", "ct.prod.a.b.c"]}));
     let config = NatsConfig {
         subject_prefix: "ct.prod".into(),
         ..config

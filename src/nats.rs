@@ -378,13 +378,19 @@ pub async fn start(
 /// captures only this keeps receiving them.
 const FORMER_PREFIX: &str = "certstream";
 
-/// Whether `pattern` captures any subject under `prefix`.
+/// Whether `pattern` captures any `<prefix>.<operator>.<log>`.
 fn overlaps(pattern: &str, prefix: &str) -> bool {
-    pattern
-        .split('.')
-        .zip(prefix.split('.'))
-        .take_while(|(token, _)| *token != ">")
-        .all(|(token, literal)| token == "*" || token == literal)
+    let mut tokens = prefix.split('.').map(Some).chain([None, None]);
+    for token in pattern.split('.') {
+        match (token, tokens.next()) {
+            (_, None) => return false,
+            (">", _) => return true,
+            ("*", _) | (_, Some(None)) => {}
+            (literal, Some(token)) if token == Some(literal) => {}
+            _ => return false,
+        }
+    }
+    tokens.next().is_none()
 }
 
 /// Whether a stream with these subjects stores what is published to `subject`.
