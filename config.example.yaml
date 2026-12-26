@@ -3,7 +3,7 @@ port: 8080
 log_level: "info"
 buffer_size: 1000
 # Seconds of lite messages kept so a client that reconnects with
-# /?since=<seen> gets what it missed; 0 is off.
+# /?since=<seen> gets what it missed, 64 MiB of them at most; 0 is off.
 # (env: CERTSTREAM_RESUME_SECONDS)
 resume_seconds: 0
 # PEM files; set both to serve HTTPS and WSS.

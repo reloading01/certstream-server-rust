@@ -2,7 +2,7 @@
 //!
 //! A client that reconnects after a drop asks for every message whose `seen` is at
 //! least `since`; the buffer keeps the last `CERTSTREAM_RESUME_SECONDS` of lite
-//! payloads for that. Off (and free) when the setting is 0.
+//! payloads for that, 64 MiB at most. Off (and free) when the setting is 0.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tokio_tungstenite::tungstenite::Utf8Bytes;
+
+/// Payload bytes kept at most, however long the window is.
+const MAX_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct ResumeBuffer {
     retain: Duration,
@@ -19,6 +22,7 @@ pub struct ResumeBuffer {
 #[derive(Default)]
 struct Inner {
     next_seq: u64,
+    bytes: usize,
     entries: VecDeque<Entry>,
 }
 
@@ -66,22 +70,25 @@ impl ResumeBuffer {
         if lite.is_empty() {
             return;
         }
+        // A copy, because serialization leaves up to twice the length allocated.
+        let payload = Utf8Bytes::from(lite.as_str());
         let mut inner = self.inner.lock();
         let seq = inner.next_seq;
         inner.next_seq += 1;
+        inner.bytes += payload.len();
         inner.entries.push_back(Entry {
             seq,
             at: now,
             seen,
-            payload: lite.clone(),
+            payload,
         });
-        while inner
-            .entries
-            .front()
-            .is_some_and(|entry| now.duration_since(entry.at) > self.retain)
+        while let Some(oldest) = inner.entries.front()
+            && (inner.bytes > MAX_BYTES || now.duration_since(oldest.at) > self.retain)
         {
+            inner.bytes -= oldest.payload.len();
             inner.entries.pop_front();
         }
+        metrics::gauge!("certstream_ws_resume_buffer_bytes").set(inner.bytes as f64);
     }
 
     /// The first batch from the first entry with `seen >= since` on. Later
@@ -200,6 +207,18 @@ mod tests {
         buf.push_at(start + Duration::from_secs(11), 111.0, &text("new"));
         let rest = buf.after(first.last_seq.unwrap());
         assert_eq!((rest.payloads, rest.expired), (vec![text("new")], 5));
+    }
+
+    #[test]
+    fn memory_is_capped_whatever_the_window() {
+        let buf = ResumeBuffer::new(3600).unwrap();
+        for i in 0..70 {
+            buf.push(100.0 + f64::from(i), &"x".repeat(1 << 20).into());
+        }
+        assert_eq!(buf.inner.lock().entries.len(), 64);
+        // The oldest six went first.
+        assert!(buf.since(105.0).start_missing);
+        assert!(!buf.since(106.0).start_missing);
     }
 
     #[test]

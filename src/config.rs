@@ -1190,7 +1190,8 @@ pub struct Config {
     pub port: u16,
     pub log_level: String,
     pub buffer_size: usize,
-    /// Seconds of lite payloads kept for `/?since=` replay; 0 turns it off.
+    /// Seconds of lite payloads kept for `/?since=` replay, 64 MiB at most; 0
+    /// turns it off.
     pub resume_seconds: u64,
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
