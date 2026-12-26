@@ -95,7 +95,9 @@ impl Filter {
     /// subscriber asked for no filtering at all, which is the unfiltered
     /// firehose and not a filter group.
     pub fn parse(domain: Option<&str>, issuer: Option<&str>) -> Result<Option<Self>, FilterError> {
-        let domains = parse_terms(domain, "domain", normalize_domain)?;
+        let mut domains = parse_terms(domain, "domain", normalize_domain)?;
+        let encoded: Vec<_> = domains.iter().filter_map(|d| punycode(d)).collect();
+        domains.extend(encoded);
         let issuers = parse_terms(issuer, "issuer", |t| t.to_lowercase())?;
         if domains.iter().any(|d| d.len() > MAX_DOMAIN_LEN) {
             return Err(FilterError::DomainTooLong);
@@ -127,7 +129,7 @@ impl Filter {
             || self
                 .issuers
                 .iter()
-                .any(|f| contains_ignore_ascii_case(cn, f) || contains_ignore_ascii_case(o, f))
+                .any(|f| contains_ignore_case(cn, f) || contains_ignore_case(o, f))
     }
 }
 
@@ -161,8 +163,8 @@ fn parse_terms(
     Ok(terms)
 }
 
-/// Lowercase, drop the root label's trailing dot, and drop a leading dot so
-/// `.example.com` and `example.com` are the same watchlist entry.
+/// Lowercase, without the root dot. A leading `.` or `*.` is dropped, since a
+/// term matches subdomains anyway.
 fn normalize_domain(raw: &str) -> String {
     let name = raw.trim().trim_end_matches('.');
     name.strip_prefix("*.")
@@ -171,8 +173,21 @@ fn normalize_domain(raw: &str) -> String {
         .to_lowercase()
 }
 
+/// The name a certificate carries for `domain`, if it has non-ASCII letters.
+fn punycode(domain: &str) -> Option<String> {
+    let in_host = |c: char| c.is_alphanumeric() || c == '.' || c == '-';
+    if domain.is_ascii() || !domain.chars().all(in_host) {
+        return None;
+    }
+    let url = reqwest::Url::parse(&format!("http://{domain}")).ok()?;
+    url.host_str().map(str::to_string)
+}
+
 /// `needle` is already lowercase; `haystack` comes off the certificate.
-fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if !needle.is_ascii() {
+        return haystack.to_lowercase().contains(needle);
+    }
     if needle.is_empty() {
         return true;
     }
@@ -551,6 +566,24 @@ mod tests {
             "example.com.",
         ] {
             assert!(matches(&f, &leaf_with(&[name], "R10", "X")), "{name}");
+        }
+    }
+
+    #[test]
+    fn terms_outside_ascii_match_what_certificates_carry() {
+        let leaf = leaf_with(&["www.xn--mnchen-3ya.de"], "R10", "X");
+        for term in ["münchen.de", "MÜNCHEN.de", "*.münchen.de"] {
+            assert!(matches(&filter(Some(term), None), &leaf), "{term}");
+        }
+        assert!(!matches(&filter(Some("munchen.de"), None), &leaf));
+
+        for (issuer, term) in [
+            ("TÜRKTRUST A.Ş.", "TÜRKTRUST A.Ş."),
+            ("Česká pošta", "česká"),
+            ("E-Tuğra", "E-TUĞRA"),
+        ] {
+            let leaf = leaf_with(&["a.example"], "CA", issuer);
+            assert!(matches(&filter(None, Some(term)), &leaf), "{term}");
         }
     }
 
