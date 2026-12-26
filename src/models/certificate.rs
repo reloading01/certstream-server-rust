@@ -271,7 +271,9 @@ fn serialize_json<T: Serialize>(value: &T, _capacity_hint: usize) -> Option<Vec<
     }
     #[cfg(all(feature = "simd", not(feature = "sonic")))]
     {
-        simd_json::to_vec(value).ok()
+        let mut buf = Vec::with_capacity(_capacity_hint);
+        simd_json::to_writer(&mut buf, value).ok()?;
+        Some(buf)
     }
     #[cfg(not(any(feature = "simd", feature = "sonic")))]
     {
@@ -297,7 +299,7 @@ impl PreSerializedMessage {
         retain_leaf: bool,
     ) -> Option<Self> {
         let full = if streams.full {
-            serialize_utf8(msg, 4096)?
+            serialize_utf8(msg, 8192)?
         } else {
             Utf8Bytes::from_static("")
         };
