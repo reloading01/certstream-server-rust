@@ -284,7 +284,10 @@ pub async fn start(
 ) -> Result<NatsSink, async_nats::Error> {
     let (connection, connected) = watch::channel(true);
     let client = async_nats::ConnectOptions::new()
-        .name(concat!("certstream-server-rust/", env!("CARGO_PKG_VERSION")))
+        .name(concat!(
+            "certstream-server-rust/",
+            env!("CARGO_PKG_VERSION")
+        ))
         .event_callback(move |event| {
             let up = match event {
                 async_nats::Event::Connected => true,

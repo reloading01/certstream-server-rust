@@ -1,7 +1,7 @@
 pub mod catalog;
+mod log_list;
 pub mod merkle;
 pub mod names_tiles;
-mod log_list;
 mod normalize;
 mod parser;
 pub mod static_ct;
@@ -91,7 +91,12 @@ impl OperatorLimiter {
         limiter
     }
 
-    fn build(name: String, floor: std::time::Duration, ceiling: std::time::Duration, burst: u32) -> Self {
+    fn build(
+        name: String,
+        floor: std::time::Duration,
+        ceiling: std::time::Duration,
+        burst: u32,
+    ) -> Self {
         let floor_us = floor.as_micros() as u64;
         Self {
             // Seed with a full bucket so startup doesn't serialize the first
@@ -125,7 +130,8 @@ impl OperatorLimiter {
             let wait = {
                 let mut s = self.state.lock().await;
                 let now = tokio::time::Instant::now();
-                let refill = now.duration_since(s.last_refill).as_secs_f64() / interval.as_secs_f64();
+                let refill =
+                    now.duration_since(s.last_refill).as_secs_f64() / interval.as_secs_f64();
                 s.tokens = (s.tokens + refill).min(self.burst);
                 s.last_refill = now;
                 if s.tokens >= 1.0 {
@@ -164,7 +170,10 @@ impl OperatorLimiter {
         let heavy = {
             let now = tokio::time::Instant::now();
             let mut adapt = self.adapt.lock();
-            if adapt.window_start.is_none_or(|t| now.duration_since(t) > JUDGE_WITHIN) {
+            if adapt
+                .window_start
+                .is_none_or(|t| now.duration_since(t) > JUDGE_WITHIN)
+            {
                 adapt.window_start = Some(now);
                 adapt.requests = 0;
                 adapt.limited = 0;
@@ -193,7 +202,10 @@ impl OperatorLimiter {
         let mut adapt = self.adapt.lock();
         let current = self.interval_us.load(Ordering::Relaxed);
         let window = BACKOFF_WINDOW.max(std::time::Duration::from_micros(current));
-        if adapt.last_backoff.is_some_and(|t| now.duration_since(t) < window) {
+        if adapt
+            .last_backoff
+            .is_some_and(|t| now.duration_since(t) < window)
+        {
             return;
         }
         adapt.last_backoff = Some(now);
@@ -210,7 +222,9 @@ impl OperatorLimiter {
             .into_iter()
             .flatten()
             .all(|t| now.duration_since(t) >= RECOVERY_QUIET);
-        let due = adapt.last_step.is_none_or(|t| now.duration_since(t) >= RECOVERY_STEP);
+        let due = adapt
+            .last_step
+            .is_none_or(|t| now.duration_since(t) >= RECOVERY_STEP);
         if quiet && due {
             adapt.last_step = Some(now);
             self.publish((current - current / 10).max(self.floor_us));
@@ -265,16 +279,26 @@ mod idle_poll_tests {
     fn delays(base: u64, ceiling: u64) -> Vec<u64> {
         (0..7)
             .map(|n| {
-                idle_poll_delay(Duration::from_millis(base), n, Duration::from_millis(ceiling))
-                    .as_millis() as u64
+                idle_poll_delay(
+                    Duration::from_millis(base),
+                    n,
+                    Duration::from_millis(ceiling),
+                )
+                .as_millis() as u64
             })
             .collect()
     }
 
     #[test]
     fn delay_doubles_per_unchanged_poll_up_to_the_ceiling() {
-        assert_eq!(delays(1000, 4000), [1000, 2000, 4000, 4000, 4000, 4000, 4000]);
-        assert_eq!(delays(1000, 15_000), [1000, 2000, 4000, 8000, 15_000, 15_000, 15_000]);
+        assert_eq!(
+            delays(1000, 4000),
+            [1000, 2000, 4000, 4000, 4000, 4000, 4000]
+        );
+        assert_eq!(
+            delays(1000, 15_000),
+            [1000, 2000, 4000, 8000, 15_000, 15_000, 15_000]
+        );
     }
 
     #[test]
@@ -334,20 +358,38 @@ mod catch_up_tests {
 
     #[test]
     fn off_by_default() {
-        assert_eq!(catch_up_target(0, 0, 0, 10_000_000, 9_999_000, Some(86_400.0)), None);
+        assert_eq!(
+            catch_up_target(0, 0, 0, 10_000_000, 9_999_000, Some(86_400.0)),
+            None
+        );
     }
 
     #[test]
     fn too_many_entries_behind_jumps_to_the_resume_point() {
-        assert_eq!(catch_up_target(100_000, 0, 1_000, 500_000, 499_000, None), Some(499_000));
-        assert_eq!(catch_up_target(100_000, 0, 400_000, 500_000, 499_000, None), None);
-        assert_eq!(catch_up_target(100_000, 0, 400_000, 500_001, 499_001, None), Some(499_001));
+        assert_eq!(
+            catch_up_target(100_000, 0, 1_000, 500_000, 499_000, None),
+            Some(499_000)
+        );
+        assert_eq!(
+            catch_up_target(100_000, 0, 400_000, 500_000, 499_000, None),
+            None
+        );
+        assert_eq!(
+            catch_up_target(100_000, 0, 400_000, 500_001, 499_001, None),
+            Some(499_001)
+        );
     }
 
     #[test]
     fn too_old_jumps_only_once_an_entry_has_been_read() {
-        assert_eq!(catch_up_target(0, 900, 1_000, 500_000, 499_000, Some(901.0)), Some(499_000));
-        assert_eq!(catch_up_target(0, 900, 1_000, 500_000, 499_000, Some(900.0)), None);
+        assert_eq!(
+            catch_up_target(0, 900, 1_000, 500_000, 499_000, Some(901.0)),
+            Some(499_000)
+        );
+        assert_eq!(
+            catch_up_target(0, 900, 1_000, 500_000, 499_000, Some(900.0)),
+            None
+        );
         assert_eq!(catch_up_target(0, 900, 1_000, 500_000, 499_000, None), None);
     }
 
@@ -355,9 +397,15 @@ mod catch_up_tests {
     fn a_late_head_does_not_age_the_entries_behind_it() {
         use super::catch_up_delay;
         // Newest entry read is 3,000 s old, but the watcher fell behind 120 s ago.
-        assert_eq!(catch_up_delay(10_000.0, Some(7_000.0), Some(9_880.0)), Some(120.0));
+        assert_eq!(
+            catch_up_delay(10_000.0, Some(7_000.0), Some(9_880.0)),
+            Some(120.0)
+        );
         // Never caught up: the entry age is the smaller of the two.
-        assert_eq!(catch_up_delay(10_000.0, Some(9_500.0), Some(100.0)), Some(500.0));
+        assert_eq!(
+            catch_up_delay(10_000.0, Some(9_500.0), Some(100.0)),
+            Some(500.0)
+        );
         assert_eq!(catch_up_delay(10_000.0, None, Some(100.0)), None);
         assert_eq!(catch_up_delay(10_000.0, Some(9_500.0), None), None);
     }
@@ -365,8 +413,14 @@ mod catch_up_tests {
     #[test]
     fn a_jump_never_moves_backwards() {
         // Old only because the head is: 300 entries to read, nothing to skip.
-        assert_eq!(catch_up_target(0, 900, 499_700, 500_000, 499_000, Some(5_000.0)), None);
-        assert_eq!(catch_up_target(10_000, 0, 495_000, 500_000, 499_000, None), None);
+        assert_eq!(
+            catch_up_target(0, 900, 499_700, 500_000, 499_000, Some(5_000.0)),
+            None
+        );
+        assert_eq!(
+            catch_up_target(10_000, 0, 495_000, 500_000, 499_000, None),
+            None
+        );
     }
 }
 
@@ -487,7 +541,10 @@ pub struct LogCounters {
 impl LogCounters {
     pub fn new(log: &str, source_id: &str) -> Self {
         let counter = |name: &'static str| {
-            let labels = [("log", log.to_string()), ("source_id", source_id.to_string())];
+            let labels = [
+                ("log", log.to_string()),
+                ("source_id", source_id.to_string()),
+            ];
             metrics::counter!(name, &labels)
         };
         Self {
@@ -567,7 +624,9 @@ pub fn broadcast_names(
         leaf: None,
     }));
     stats.messages_sent.fetch_add(1, Ordering::Relaxed);
-    stats.bytes_serialized.fetch_add(size as u64, Ordering::Relaxed);
+    stats
+        .bytes_serialized
+        .fetch_add(size as u64, Ordering::Relaxed);
     metrics::counter!("certstream_bytes_serialized_total").increment(size as u64);
     counters.sent.increment(1);
 }
@@ -851,7 +910,10 @@ mod broadcast_tests {
             l.back_off_at(t);
             t += std::time::Duration::from_secs(10);
         }
-        assert_eq!(l.interval_us.load(Ordering::Relaxed), SLOWEST_INTERVAL.as_micros() as u64);
+        assert_eq!(
+            l.interval_us.load(Ordering::Relaxed),
+            SLOWEST_INTERVAL.as_micros() as u64
+        );
     }
 
     #[test]
@@ -872,7 +934,11 @@ mod broadcast_tests {
         l.recover_at(t);
         assert_eq!(interval_ms(&l), 175);
         l.recover_at(t + std::time::Duration::from_millis(500));
-        assert_eq!(interval_ms(&l), 175, "a step is not repeated inside RECOVERY_STEP");
+        assert_eq!(
+            interval_ms(&l),
+            175,
+            "a step is not repeated inside RECOVERY_STEP"
+        );
 
         for _ in 0..80 {
             t += RECOVERY_STEP;

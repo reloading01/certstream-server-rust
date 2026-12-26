@@ -271,10 +271,8 @@ pub fn inherit_operators(discovered: &[CtLog], overrides: &mut [CtLog]) {
         {
             continue;
         }
-        if let Some((operator, display)) = override_log
-            .log_id
-            .as_deref()
-            .and_then(|id| by_id.get(id))
+        if let Some((operator, display)) =
+            override_log.log_id.as_deref().and_then(|id| by_id.get(id))
         {
             override_log.operator_display = (*display).to_string();
             override_log.operator = (*operator).to_string();
@@ -710,7 +708,10 @@ mod tests {
 
         assert_eq!(
             exclusions.unmatched(&refs),
-            vec!["geomis".to_string(), "https://nowhere.example/log".to_string()]
+            vec![
+                "geomis".to_string(),
+                "https://nowhere.example/log".to_string()
+            ]
         );
     }
 

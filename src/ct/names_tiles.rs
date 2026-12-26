@@ -148,7 +148,11 @@ mod tests {
     }
 
     fn names_at(slots: &[Option<NamesEntry>], i: usize) -> &[String] {
-        slots[i].as_ref().expect("slot holds an entry").domains.as_slice()
+        slots[i]
+            .as_ref()
+            .expect("slot holds an entry")
+            .domains
+            .as_slice()
     }
 
     #[test]

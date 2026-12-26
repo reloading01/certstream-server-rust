@@ -5,12 +5,12 @@
 //! groups' domains are looked up together, and the already-serialized payload
 //! is handed to the group rather than re-rendered per client.
 
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::net::{IpAddr, Ipv6Addr};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use futures_util::FutureExt;
 use parking_lot::Mutex;
@@ -58,7 +58,10 @@ impl std::fmt::Display for FilterError {
             }
             Self::EmptyTerm { field } => write!(f, "`{field}` contains an empty term"),
             Self::DomainTooLong => {
-                write!(f, "`domain` terms may be at most {MAX_DOMAIN_LEN} bytes long")
+                write!(
+                    f,
+                    "`domain` terms may be at most {MAX_DOMAIN_LEN} bytes long"
+                )
             }
             Self::TooManyGroups => write!(
                 f,
@@ -379,7 +382,10 @@ impl FilterHub {
             inner.open_group(&key, filter);
         }
 
-        let group = inner.groups.get_mut(&key).expect("the group was just opened");
+        let group = inner
+            .groups
+            .get_mut(&key)
+            .expect("the group was just opened");
         group.seats.push(client);
         let subscription = Subscription {
             rx: group.tx.subscribe(),
@@ -405,7 +411,11 @@ impl FilterHub {
             debug!("filter dispatcher started");
             // `dispatching` stays true across a panic: clearing it would let a
             // new subscriber start a second dispatcher and deliver twice.
-            while AssertUnwindSafe(self.dispatch(&mut rx)).catch_unwind().await.is_err() {
+            while AssertUnwindSafe(self.dispatch(&mut rx))
+                .catch_unwind()
+                .await
+                .is_err()
+            {
                 metrics::counter!("certstream_worker_panics").increment(1);
                 self.charge_groups(1);
                 error!("filter dispatcher panicked, continuing with the next message");
@@ -514,9 +524,18 @@ mod tests {
     #[test]
     fn a_filter_does_not_match_a_name_that_merely_ends_with_it() {
         let f = filter(Some("example.com"), None);
-        assert!(!matches(&f, &leaf_with(&["notexample.com"], "R10", "Let's Encrypt")));
-        assert!(!matches(&f, &leaf_with(&["myexample.com"], "R10", "Let's Encrypt")));
-        assert!(!matches(&f, &leaf_with(&["example.com.evil.net"], "R10", "X")));
+        assert!(!matches(
+            &f,
+            &leaf_with(&["notexample.com"], "R10", "Let's Encrypt")
+        ));
+        assert!(!matches(
+            &f,
+            &leaf_with(&["myexample.com"], "R10", "Let's Encrypt")
+        ));
+        assert!(!matches(
+            &f,
+            &leaf_with(&["example.com.evil.net"], "R10", "X")
+        ));
     }
 
     #[test]
@@ -542,8 +561,14 @@ mod tests {
         assert!(matches(&f, &leaf_with(&["*.example.com"], "R10", "X")));
 
         let deeper = filter(Some("sub.example.com"), None);
-        assert!(matches(&deeper, &leaf_with(&["*.sub.example.com"], "R10", "X")));
-        assert!(!matches(&deeper, &leaf_with(&["*.other.example.com"], "R10", "X")));
+        assert!(matches(
+            &deeper,
+            &leaf_with(&["*.sub.example.com"], "R10", "X")
+        ));
+        assert!(!matches(
+            &deeper,
+            &leaf_with(&["*.other.example.com"], "R10", "X")
+        ));
     }
 
     /// Certificate names are not always ASCII: an organisation name in the CN
@@ -552,7 +577,10 @@ mod tests {
     fn a_name_outside_ascii_is_compared_like_any_other() {
         let leaf = leaf_with(&["Stadtwerke Köln GmbH", "www.köln.example"], "R10", "X");
         for len in 1..30 {
-            assert!(!matches(&filter(Some(&"a".repeat(len)), None), &leaf), "{len} bytes");
+            assert!(
+                !matches(&filter(Some(&"a".repeat(len)), None), &leaf),
+                "{len} bytes"
+            );
         }
         assert!(matches(&filter(Some("köln.example"), None), &leaf));
     }
@@ -560,8 +588,14 @@ mod tests {
     #[test]
     fn any_matching_san_is_enough() {
         let f = filter(Some("example.com"), None);
-        assert!(matches(&f, &leaf_with(&["other.org", "www.example.com"], "R10", "X")));
-        assert!(!matches(&f, &leaf_with(&["other.org", "third.net"], "R10", "X")));
+        assert!(matches(
+            &f,
+            &leaf_with(&["other.org", "www.example.com"], "R10", "X")
+        ));
+        assert!(!matches(
+            &f,
+            &leaf_with(&["other.org", "third.net"], "R10", "X")
+        ));
     }
 
     #[test]
@@ -585,7 +619,11 @@ mod tests {
                 .map(|(key, _)| key.clone())
                 .collect();
             keys.sort();
-            assert_eq!(bits.len(), keys.len(), "a group was handed the certificate twice");
+            assert_eq!(
+                bits.len(),
+                keys.len(),
+                "a group was handed the certificate twice"
+            );
             keys.concat()
         };
 
@@ -603,20 +641,41 @@ mod tests {
     #[test]
     fn issuer_matches_the_cn_or_the_o() {
         let by_o = filter(None, Some("let's encrypt"));
-        assert!(matches(&by_o, &leaf_with(&["a.com"], "R10", "Let's Encrypt")));
-        assert!(!matches(&by_o, &leaf_with(&["a.com"], "WE1", "Google Trust Services")));
+        assert!(matches(
+            &by_o,
+            &leaf_with(&["a.com"], "R10", "Let's Encrypt")
+        ));
+        assert!(!matches(
+            &by_o,
+            &leaf_with(&["a.com"], "WE1", "Google Trust Services")
+        ));
 
         let by_cn = filter(None, Some("r10"));
-        assert!(matches(&by_cn, &leaf_with(&["a.com"], "R10", "Let's Encrypt")));
-        assert!(!matches(&by_cn, &leaf_with(&["a.com"], "R11", "Let's Encrypt")));
+        assert!(matches(
+            &by_cn,
+            &leaf_with(&["a.com"], "R10", "Let's Encrypt")
+        ));
+        assert!(!matches(
+            &by_cn,
+            &leaf_with(&["a.com"], "R11", "Let's Encrypt")
+        ));
     }
 
     #[test]
     fn domain_and_issuer_are_both_required_when_both_are_given() {
         let f = filter(Some("example.com"), Some("let's encrypt"));
-        assert!(matches(&f, &leaf_with(&["www.example.com"], "R10", "Let's Encrypt")));
-        assert!(!matches(&f, &leaf_with(&["www.example.com"], "WE1", "Google Trust Services")));
-        assert!(!matches(&f, &leaf_with(&["www.other.org"], "R10", "Let's Encrypt")));
+        assert!(matches(
+            &f,
+            &leaf_with(&["www.example.com"], "R10", "Let's Encrypt")
+        ));
+        assert!(!matches(
+            &f,
+            &leaf_with(&["www.example.com"], "WE1", "Google Trust Services")
+        ));
+        assert!(!matches(
+            &f,
+            &leaf_with(&["www.other.org"], "R10", "Let's Encrypt")
+        ));
     }
 
     #[test]
@@ -676,11 +735,17 @@ mod tests {
         let (tx, _rx) = broadcast::channel(16);
         let hub = FilterHub::new(tx);
 
-        let _a = hub.subscribe(filter(Some("example.com"), None), LOCAL).unwrap();
-        let _b = hub.subscribe(filter(Some("EXAMPLE.COM"), None), LOCAL).unwrap();
+        let _a = hub
+            .subscribe(filter(Some("example.com"), None), LOCAL)
+            .unwrap();
+        let _b = hub
+            .subscribe(filter(Some("EXAMPLE.COM"), None), LOCAL)
+            .unwrap();
         assert_eq!(hub.group_count(), 1, "one predicate, one group");
 
-        let _c = hub.subscribe(filter(Some("other.org"), None), LOCAL).unwrap();
+        let _c = hub
+            .subscribe(filter(Some("other.org"), None), LOCAL)
+            .unwrap();
         assert_eq!(hub.group_count(), 2);
         assert!(hub.active());
     }
@@ -692,8 +757,12 @@ mod tests {
         let (tx, _rx) = broadcast::channel(16);
         let hub = FilterHub::new(tx);
 
-        let mut a = hub.subscribe(filter(Some("example.com"), None), LOCAL).unwrap();
-        let mut b = hub.subscribe(filter(Some("other.org"), None), LOCAL).unwrap();
+        let mut a = hub
+            .subscribe(filter(Some("example.com"), None), LOCAL)
+            .unwrap();
+        let mut b = hub
+            .subscribe(filter(Some("other.org"), None), LOCAL)
+            .unwrap();
         assert_eq!(a.upstream_gap.take(), 0);
         assert_eq!(b.upstream_gap.take(), 0);
 
@@ -715,13 +784,17 @@ mod tests {
         let (tx, _rx) = broadcast::channel(16);
         let hub = FilterHub::new(tx);
 
-        let mut first = hub.subscribe(filter(Some("example.com"), None), LOCAL).unwrap();
+        let mut first = hub
+            .subscribe(filter(Some("example.com"), None), LOCAL)
+            .unwrap();
         for group in hub.inner.lock().groups.values() {
             group.upstream_gap.fetch_add(5, Ordering::Relaxed);
         }
         assert_eq!(first.upstream_gap.take(), 5);
 
-        let mut late = hub.subscribe(filter(Some("example.com"), None), LOCAL).unwrap();
+        let mut late = hub
+            .subscribe(filter(Some("example.com"), None), LOCAL)
+            .unwrap();
         assert_eq!(late.upstream_gap.take(), 0);
     }
 
@@ -732,7 +805,10 @@ mod tests {
 
         let mut held = Vec::new();
         for i in 0..MAX_GROUPS {
-            held.push(hub.subscribe(filter(Some(&format!("d{i}.com")), None), LOCAL).unwrap());
+            held.push(
+                hub.subscribe(filter(Some(&format!("d{i}.com")), None), LOCAL)
+                    .unwrap(),
+            );
         }
         let Err(err) = hub.subscribe(filter(Some("one.too.many.com"), None), LOCAL) else {
             panic!("the group ceiling must reject a new predicate");
@@ -744,14 +820,19 @@ mod tests {
 
         // A closed filter makes room at once, not at the next certificate.
         held.pop();
-        assert!(hub.subscribe(filter(Some("one.too.many.com"), None), LOCAL).is_ok());
+        assert!(
+            hub.subscribe(filter(Some("one.too.many.com"), None), LOCAL)
+                .is_ok()
+        );
     }
 
     #[tokio::test]
     async fn a_name_outside_ascii_does_not_stop_the_dispatcher() {
         let (tx, _rx) = broadcast::channel(16);
         let hub = FilterHub::new(tx.clone());
-        let mut sub = hub.subscribe(filter(Some("example.com"), None), LOCAL).unwrap();
+        let mut sub = hub
+            .subscribe(filter(Some("example.com"), None), LOCAL)
+            .unwrap();
 
         tx.send(message(&["Stadtwerke Köln GmbH xx"])).unwrap();
         tokio::task::yield_now().await;
@@ -771,16 +852,25 @@ mod tests {
         for i in 0..MAX_GROUPS_PER_CLIENT {
             // Another address of the same /64 each time.
             let from = ip(&format!("2001:db8:0:1::{i:x}"));
-            held.push(hub.subscribe(filter(Some(&format!("d{i}.com")), None), from).unwrap());
+            held.push(
+                hub.subscribe(filter(Some(&format!("d{i}.com")), None), from)
+                    .unwrap(),
+            );
         }
         let extra = || filter(Some("extra.com"), None);
         let refusal = |from| hub.subscribe(extra(), ip(from)).err();
-        assert_eq!(refusal("2001:db8:0:1::ffff"), Some(FilterError::TooManyForClient));
+        assert_eq!(
+            refusal("2001:db8:0:1::ffff"),
+            Some(FilterError::TooManyForClient)
+        );
         assert_eq!(refusal("2001:db8:0:2::1"), None);
         assert_eq!(refusal("203.0.113.9"), None);
 
         // Sharing a filter somebody already has costs nothing.
-        assert!(hub.subscribe(filter(Some("d0.com"), None), ip("2001:db8:0:1::1")).is_ok());
+        assert!(
+            hub.subscribe(filter(Some("d0.com"), None), ip("2001:db8:0:1::1"))
+                .is_ok()
+        );
 
         held.pop();
         assert_eq!(refusal("2001:db8:0:1::ffff"), None);

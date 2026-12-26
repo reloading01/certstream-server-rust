@@ -1,14 +1,14 @@
-use axum::{extract::State, http::StatusCode, Json};
+use axum::{Json, extract::State, http::StatusCode};
 use serde::Serialize;
 use smallvec::smallvec;
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::api::LogTracker;
-use crate::websocket::AppState;
 use crate::models::{
     CertificateData, CertificateMessage, ChainCert, Extensions, LeafCert, Source, Subject,
 };
+use crate::websocket::AppState;
 
 pub struct HealthState {
     pub log_tracker: Arc<LogTracker>,

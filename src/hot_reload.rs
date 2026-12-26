@@ -5,8 +5,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::config::{
-    Config,
-    AuthConfig, ConnectionLimitConfig, RateLimitConfig, resolve_access, unknown_yaml_keys,
+    AuthConfig, Config, ConnectionLimitConfig, RateLimitConfig, resolve_access, unknown_yaml_keys,
 };
 
 #[derive(Debug, Clone)]
@@ -153,7 +152,8 @@ fn load_hot_reloadable_config(
             };
             // A tokens list alone must not open a server that had auth on.
             if config.auth.enabled != current.auth.enabled
-                && serde_yaml::from_str::<Value>(content).is_ok_and(|y| y["auth"]["enabled"].is_null())
+                && serde_yaml::from_str::<Value>(content)
+                    .is_ok_and(|y| y["auth"]["enabled"].is_null())
             {
                 config.auth.enabled = current.auth.enabled;
             }
@@ -256,7 +256,10 @@ auth:
             current.auth.tokens = vec!["old".to_string()];
             let load = |yaml: &str| load_hot_reloadable_config(yaml, &current).unwrap().auth;
             let auth = load("auth: {tokens: [new]}\n");
-            assert_eq!((auth.enabled, auth.tokens), (enabled, vec!["new".to_string()]));
+            assert_eq!(
+                (auth.enabled, auth.tokens),
+                (enabled, vec!["new".to_string()])
+            );
             assert!(!load("auth: {enabled: false, tokens: [new]}\n").enabled);
         }
     }
@@ -287,12 +290,14 @@ auth:
         std::fs::write(&path, limit(1)).unwrap();
         let manager = HotReloadManager::new(make_default_config());
         let cancel = CancellationToken::new();
-        manager.clone().start_watching(
-            path.to_str().map(str::to_string),
-            Duration::from_millis(5),
-            cancel.clone(),
-        )
-        .unwrap();
+        manager
+            .clone()
+            .start_watching(
+                path.to_str().map(str::to_string),
+                Duration::from_millis(5),
+                cancel.clone(),
+            )
+            .unwrap();
         assert_eq!(manager.get().connection_limit.max_connections, 1);
 
         for max in 2..6 {

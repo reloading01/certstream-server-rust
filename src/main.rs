@@ -12,8 +12,8 @@ mod lag_policy;
 mod listener;
 mod memstats;
 mod middleware;
-mod nats;
 mod models;
+mod nats;
 mod rate_limit;
 mod resume;
 mod sse;
@@ -21,7 +21,9 @@ mod state;
 mod tls;
 mod websocket;
 
-use axum::{http::header, middleware as axum_middleware, response::IntoResponse, routing::get, Router};
+use axum::{
+    Router, http::header, middleware as axum_middleware, response::IntoResponse, routing::get,
+};
 use metrics_exporter_prometheus::PrometheusBuilder;
 use reqwest::Client;
 use std::net::SocketAddr;
@@ -41,19 +43,19 @@ use config::{Config, ConfigValidationError, CtLogConfig};
 use ct::catalog::{SignedCatalog, catalog_registry};
 use ct::{WatcherContext, fetch_log_list};
 use dedup::DedupFilter;
-use health::{deep_health, example_json, health, HealthState};
+use health::{HealthState, deep_health, example_json, health};
 use hot_reload::{HotReloadManager, HotReloadableConfig};
 use middleware::{
-    auth_middleware, rate_limit_middleware, resolve_client_ip, AuthMiddleware, ConnectionLimiter,
-    TrustedProxies,
+    AuthMiddleware, ConnectionLimiter, TrustedProxies, auth_middleware, rate_limit_middleware,
+    resolve_client_ip,
 };
 use models::PreSerializedMessage;
 use rate_limit::RateLimiter;
 use sse::handle_sse_stream;
 use state::StateManager;
 use websocket::{
-    handle_domains_only, handle_full_stream, handle_lite_stream, handle_v2_stream, latest_json,
-    AppState, ConnectionCounter,
+    AppState, ConnectionCounter, handle_domains_only, handle_full_stream, handle_lite_stream,
+    handle_v2_stream, latest_json,
 };
 
 // The workload alloc/frees multi-MB tile and batch buffers across ~100 watcher
@@ -171,7 +173,9 @@ async fn main() {
     // 0` would reach `broadcast::channel(0)` and panic on a fresh boot.
     // `--export-metrics` and `--dry-run` are still allowed to skip
     // because they're operator probes, not real servers.
-    if !cli_args.export_metrics && let Err(errors) = config.validate() {
+    if !cli_args.export_metrics
+        && let Err(errors) = config.validate()
+    {
         print_config_warnings(&config);
         eprintln!("Configuration validation failed:");
         for err in errors {
@@ -191,7 +195,7 @@ async fn main() {
         metrics::counter!("certstream_per_ip_limit_rejected").increment(0);
         metrics::counter!("certstream_log_health_checks_failed").increment(0);
         metrics::counter!("certstream_duplicates_filtered").increment(0);
-    metrics::counter!("certstream_malformed_san_total").increment(0);
+        metrics::counter!("certstream_malformed_san_total").increment(0);
         metrics::counter!("certstream_static_ct_checkpoint_errors").increment(0);
         metrics::counter!("certstream_ws_messages_lagged").increment(0);
         metrics::counter!("certstream_ws_disconnect_lag").increment(0);
@@ -210,8 +214,7 @@ async fn main() {
     tracing_subscriber::fmt()
         .with_writer(log_output)
         .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new(&config.log_level)),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&config.log_level)),
         )
         .init();
 
@@ -252,8 +255,7 @@ async fn main() {
     // the guard that skips serialization when nobody is listening. `send()`
     // returning `Err(SendError)` with no subscribers is already ignored
     // downstream, so nothing needs the placeholder.
-    let tx: broadcast::Sender<Arc<PreSerializedMessage>> =
-        broadcast::channel(config.buffer_size).0;
+    let tx: broadcast::Sender<Arc<PreSerializedMessage>> = broadcast::channel(config.buffer_size).0;
 
     // Server-side subscription filters. Dormant — and free — until the first
     // filtered subscriber connects.
@@ -279,8 +281,8 @@ async fn main() {
         }
     };
 
-    let client = build_ct_client(&config.ct_log, &user_agent, false)
-        .expect("failed to build http client");
+    let client =
+        build_ct_client(&config.ct_log, &user_agent, false).expect("failed to build http client");
     let transport = OperatorTransport::new(&config.ct_log, &user_agent);
 
     let state_manager = match StateManager::new(
@@ -354,7 +356,9 @@ async fn main() {
         config.dedup.capacity,
         Duration::from_secs(config.dedup.ttl_secs),
     ));
-    dedup_filter.clone().start_cleanup_task(shutdown_token.clone());
+    dedup_filter
+        .clone()
+        .start_cleanup_task(shutdown_token.clone());
     info!(
         capacity = config.dedup.capacity,
         ttl_secs = config.dedup.ttl_secs,
@@ -373,7 +377,10 @@ async fn main() {
     let cert_cache = Arc::new(CertificateCache::new(cache_capacity));
     let resume_buffer = resume::ResumeBuffer::new(config.resume_seconds);
     if resume_buffer.is_some() {
-        info!(seconds = config.resume_seconds, "lite stream resume buffer enabled");
+        info!(
+            seconds = config.resume_seconds,
+            "lite stream resume buffer enabled"
+        );
     }
 
     let rate_limiter = RateLimiter::new(config.rate_limit.clone(), hot_reload_manager.clone());
@@ -455,13 +462,20 @@ async fn main() {
             error!("no CT log watchers were started — refusing to run with zero sources");
             std::process::exit(1);
         }
-        info!(rfc6962 = rfc_count, static_ct = static_count, "CT watcher pool started");
+        info!(
+            rfc6962 = rfc_count,
+            static_ct = static_count,
+            "CT watcher pool started"
+        );
 
         let refresh_secs = config.ct_log.log_refresh_interval_secs;
         if refresh_secs == 0 {
             info!("periodic log list refresh disabled");
         } else {
-            info!(interval_secs = refresh_secs, "periodic log list refresh enabled");
+            info!(
+                interval_secs = refresh_secs,
+                "periodic log list refresh enabled"
+            );
         }
         if refresh_secs > 0 || !complete {
             spawn_log_refresh(
@@ -573,16 +587,15 @@ fn spawn_signal_handler(shutdown_token: CancellationToken) {
             // Set up both signals before selecting; if either fails, log and
             // cancel immediately so the server shuts down rather than running
             // silently un-stoppable.
-            let mut sigterm = match tokio::signal::unix::signal(
-                tokio::signal::unix::SignalKind::terminate(),
-            ) {
-                Ok(s) => s,
-                Err(e) => {
-                    error!(error = %e, "failed to register SIGTERM handler, shutting down");
-                    shutdown_token.cancel();
-                    return;
-                }
-            };
+            let mut sigterm =
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        error!(error = %e, "failed to register SIGTERM handler, shutting down");
+                        shutdown_token.cancel();
+                        return;
+                    }
+                };
 
             tokio::select! {
                 result = tokio::signal::ctrl_c() => {
@@ -780,7 +793,9 @@ async fn resolve_logs(
         &config.ct_log.catalog_authority_overrides,
         config.custom_logs.clone(),
         Duration::from_secs(config.ct_log.request_timeout_secs),
-        ctx.config.user_agent_override().unwrap_or(DEFAULT_USER_AGENT),
+        ctx.config
+            .user_agent_override()
+            .unwrap_or(DEFAULT_USER_AGENT),
         &ct::LogExclusions::new(
             &config.ct_log.excluded_operators,
             &config.ct_log.excluded_logs,
@@ -792,8 +807,12 @@ async fn resolve_logs(
     // Splice in configured static logs by expected CT log ID when provided.
     // A configured static log with the same CT log ID as a discovered log
     // replaces it only if non-replaceable identity fields still agree.
-    let mut static_overrides: Vec<ct::CtLog> =
-        config.static_logs.iter().cloned().map(ct::CtLog::from).collect();
+    let mut static_overrides: Vec<ct::CtLog> = config
+        .static_logs
+        .iter()
+        .cloned()
+        .map(ct::CtLog::from)
+        .collect();
 
     // Rate limits are keyed by operator, so an override has to carry the
     // operator name of the log it replaces rather than the generic one
@@ -916,8 +935,9 @@ fn reconcile_pool(
     let local_keys = &local_keys;
 
     // Partition by type — the two watcher pools differ in protocol.
-    let (rfc_logs, static_logs): (Vec<_>, Vec<_>) =
-        logs.into_iter().partition(|l| l.log_type == LogType::Rfc6962);
+    let (rfc_logs, static_logs): (Vec<_>, Vec<_>) = logs
+        .into_iter()
+        .partition(|l| l.log_type == LogType::Rfc6962);
 
     let rfc_started = spawn_pool(
         "RFC 6962",
@@ -1743,7 +1763,10 @@ fn print_config_validation(config: &Config) {
             println!("SSE: {}", config.protocols.sse);
             println!("API: {}", config.protocols.api);
             println!("Metrics: {}", config.protocols.metrics);
-            println!("Connection limit enabled: {}", config.connection_limit.enabled);
+            println!(
+                "Connection limit enabled: {}",
+                config.connection_limit.enabled
+            );
             println!("Rate limit enabled: {}", config.rate_limit.enabled);
             println!("Auth enabled: {}", config.auth.enabled);
             println!("Hot reload enabled: {}", config.hot_reload.enabled);
@@ -2000,7 +2023,12 @@ mod tests {
     #[tokio::test]
     async fn the_original_addresses_are_served() {
         let (router, _) = router_for("", None);
-        for path in ["/full-stream", "/full-stream/", "/domains-only", "/domains-only/"] {
+        for path in [
+            "/full-stream",
+            "/full-stream/",
+            "/domains-only",
+            "/domains-only/",
+        ] {
             // Found, and refused for not being an upgrade.
             assert_eq!(status(&router, path, &[]).await, 400, "{path}");
         }
@@ -2044,7 +2072,10 @@ mod tests {
         let stopped = retire_absent(&mut pool, &present, RemovedLogPolicy::Stop, &tracker);
 
         assert_eq!(stopped, 1);
-        assert!(gone.is_cancelled(), "the delisted watcher must be cancelled");
+        assert!(
+            gone.is_cancelled(),
+            "the delisted watcher must be cancelled"
+        );
         assert!(!kept.is_cancelled(), "a listed watcher must keep running");
         assert!(pool.running.contains_key("id:still-listed"));
         assert!(!pool.running.contains_key("id:delisted"));
@@ -2056,7 +2087,12 @@ mod tests {
     fn retire_absent_never_stops_a_locally_configured_log() {
         let tracker = LogTracker::new();
         let mut pool = WatcherPool::default();
-        let local = running(&mut pool, "url:https://mine.example", "https://mine.example", true);
+        let local = running(
+            &mut pool,
+            "url:https://mine.example",
+            "https://mine.example",
+            true,
+        );
 
         let stopped = retire_absent(&mut pool, &HashSet::new(), RemovedLogPolicy::Stop, &tracker);
 
@@ -2198,13 +2234,18 @@ mod tests {
             transport.client_for("digicert", &shared),
             &shared
         ));
-        assert!(std::ptr::eq(transport.client_for("google", &shared), &shared));
+        assert!(std::ptr::eq(
+            transport.client_for("google", &shared),
+            &shared
+        ));
     }
 
     #[test]
     fn unmatched_operator_keys_reports_only_misses() {
-        let known: std::collections::HashSet<String> =
-            ["digicert", "google"].iter().map(|s| s.to_string()).collect();
+        let known: std::collections::HashSet<String> = ["digicert", "google"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let configured = vec![
             "DigiCert".to_string(),
             "Geomys".to_string(),

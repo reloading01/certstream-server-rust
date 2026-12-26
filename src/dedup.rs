@@ -115,7 +115,9 @@ impl DedupFilter {
             metrics::counter!("certstream_dedup_capacity_trims").increment(trimmed);
         }
         let remaining = window.len();
-        let effective = now.duration_since(window.generations[0].born).max(self.slice());
+        let effective = now
+            .duration_since(window.generations[0].born)
+            .max(self.slice());
         if before > remaining {
             debug!(
                 removed = before - remaining,
@@ -139,7 +141,8 @@ impl DedupFilter {
 
     pub fn start_cleanup_task(self: Arc<Self>, cancel: CancellationToken) {
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(DEFAULT_CLEANUP_INTERVAL_SECS));
+            let mut tick =
+                tokio::time::interval(Duration::from_secs(DEFAULT_CLEANUP_INTERVAL_SECS));
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => {
@@ -264,7 +267,10 @@ mod tests {
         assert!(filter.is_new(&a));
         assert!(!filter.is_new(&b));
         a[0] = 9;
-        assert!(filter.is_new(&a), "a change in the first 16 bytes is a different key");
+        assert!(
+            filter.is_new(&a),
+            "a change in the first 16 bytes is a different key"
+        );
     }
 
     #[test]
@@ -308,8 +314,14 @@ mod tests {
         }
         filter.cleanup();
         assert!(filter.len() < 40, "the oldest slice must have gone");
-        assert!(filter.is_new(&numbered(0)), "the oldest key must be forgotten");
-        assert!(!filter.is_new(&numbered(39)), "the newest key must still be held");
+        assert!(
+            filter.is_new(&numbered(0)),
+            "the oldest key must be forgotten"
+        );
+        assert!(
+            !filter.is_new(&numbered(39)),
+            "the newest key must still be held"
+        );
     }
 
     /// A burst that fits in one slice cannot be trimmed without forgetting

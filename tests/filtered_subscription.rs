@@ -10,19 +10,19 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::routing::get;
 use axum::Router;
+use axum::routing::get;
 use certstream_server_rust::api::ServerStats;
 use certstream_server_rust::config::{ConnectionLimitConfig, StreamConfig};
 use certstream_server_rust::deflate::DeflateHub;
 use certstream_server_rust::filter::FilterHub;
-use certstream_server_rust::middleware::{resolve_client_ip, ConnectionLimiter, TrustedProxies};
+use certstream_server_rust::middleware::{ConnectionLimiter, TrustedProxies, resolve_client_ip};
 use certstream_server_rust::models::{Extensions, LeafCert, PreSerializedMessage, Subject};
 use certstream_server_rust::sse::handle_sse_stream;
 use certstream_server_rust::websocket::{AppState, ConnectionCounter};
 use smallvec::SmallVec;
-use tokio_tungstenite::tungstenite::Utf8Bytes;
 use tokio::sync::broadcast;
+use tokio_tungstenite::tungstenite::Utf8Bytes;
 
 struct Harness {
     addr: SocketAddr,
@@ -214,7 +214,10 @@ async fn a_filtered_subscriber_receives_only_its_matches() {
 async fn domain_and_issuer_narrow_together() {
     let h = start().await;
 
-    let mut sock = open_sse(h.addr, "stream=lite&domain=example.com&issuer=let%27s%20encrypt");
+    let mut sock = open_sse(
+        h.addr,
+        "stream=lite&domain=example.com&issuer=let%27s%20encrypt",
+    );
     assert!(read_head(&mut sock).starts_with("HTTP/1.1 200"));
     tokio::time::sleep(Duration::from_millis(300)).await;
 

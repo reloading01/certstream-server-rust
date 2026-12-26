@@ -2,16 +2,16 @@ use axum::{
     extract::{ConnectInfo, Query, State},
     http::{HeaderMap, StatusCode},
     response::{
-        sse::{Event, KeepAlive, Sse},
         IntoResponse,
+        sse::{Event, KeepAlive, Sse},
     },
 };
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio_stream::wrappers::{errors::BroadcastStreamRecvError, BroadcastStream};
+use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use tokio_util::sync::WaitForCancellationFutureOwned;
 use tracing::{debug, info};
 
@@ -56,7 +56,10 @@ pub async fn handle_sse_stream(
 ) -> impl IntoResponse {
     let ip = addr.ip();
 
-    let slot = match state.limiter.acquire(ip, AccountLimit::from_headers(&headers)) {
+    let slot = match state
+        .limiter
+        .acquire(ip, AccountLimit::from_headers(&headers))
+    {
         Ok(slot) => slot,
         Err(rejection) => return rejection.into_response(),
     };

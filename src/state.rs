@@ -2,8 +2,8 @@ use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -110,8 +110,7 @@ impl StateManager {
         };
 
         let content = fs::read_to_string(path).map_err(|e| fail(e.into()))?;
-        let state_file =
-            serde_json::from_str::<StateFile>(&content).map_err(|e| fail(e.into()))?;
+        let state_file = serde_json::from_str::<StateFile>(&content).map_err(|e| fail(e.into()))?;
 
         for (log_url, state) in state_file.logs {
             if let Some(log_id) = &state.log_id {
@@ -549,7 +548,11 @@ mod tests {
         manager.save_if_dirty().await;
         assert_eq!(saved(), 101, "record 101 is not stored yet");
 
-        assert_eq!(manager.get_index(url), Some(101), "a watcher starting now has to read it");
+        assert_eq!(
+            manager.get_index(url),
+            Some(101),
+            "a watcher starting now has to read it"
+        );
 
         acks.record_ack(&key, 101);
         manager.update_index(url, 9_000, 9_500);
@@ -668,10 +671,7 @@ mod tests {
         }
 
         for i in 0..10 {
-            assert_eq!(
-                manager.get_index(&format!("log_{}", i)),
-                Some(i * 100)
-            );
+            assert_eq!(manager.get_index(&format!("log_{}", i)), Some(i * 100));
         }
     }
 
@@ -704,10 +704,7 @@ mod tests {
                 Some(12_345_678),
                 "high_water must be reloadable across restart"
             );
-            assert_eq!(
-                mgr.get_index("https://static.example.com"),
-                Some(1000),
-            );
+            assert_eq!(mgr.get_index("https://static.example.com"), Some(1000),);
             // Unknown logs return None (not 0!) so the watcher falls back to fresh start.
             assert_eq!(mgr.get_tree_size("https://unknown.example.com"), None);
         }
@@ -742,11 +739,16 @@ mod tests {
     fn the_last_save_before_exit_reaches_the_file() {
         let path = temp_state_path("exit_save");
         cleanup_file(&path);
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         runtime.block_on(async {
             let manager = StateManager::new(Some(path.clone()), StateRecovery::Fresh).unwrap();
             let cancel = CancellationToken::new();
-            manager.clone().start_periodic_save(Duration::from_secs(30), cancel.clone());
+            manager
+                .clone()
+                .start_periodic_save(Duration::from_secs(30), cancel.clone());
             tokio::task::yield_now().await;
             manager.update_index("log1", 700, 900);
             cancel.cancel();

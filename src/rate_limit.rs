@@ -111,10 +111,7 @@ pub struct RateLimiter {
 }
 
 impl RateLimiter {
-    pub fn new(
-        config: RateLimitConfig,
-        hot_reload: Option<Arc<HotReloadManager>>,
-    ) -> Arc<Self> {
+    pub fn new(config: RateLimitConfig, hot_reload: Option<Arc<HotReloadManager>>) -> Arc<Self> {
         Arc::new(Self {
             hot_reload,
             fallback_config: config,
@@ -200,7 +197,8 @@ impl RateLimiter {
             return RateLimitResult::Allowed;
         }
 
-        metrics::counter!("certstream_rate_limit_rejected", "reason" => "token_bucket").increment(1);
+        metrics::counter!("certstream_rate_limit_rejected", "reason" => "token_bucket")
+            .increment(1);
         RateLimitResult::Rejected {
             retry_after_ms: (1000.0 / config.refill_rate.max(1.0)) as u64,
         }

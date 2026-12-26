@@ -12,18 +12,20 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio_tungstenite::tungstenite::Utf8Bytes;
-use axum::routing::get;
 use axum::Router;
+use axum::routing::get;
 use certstream_server_rust::api::ServerStats;
 use certstream_server_rust::config::{ConnectionLimitConfig, StreamConfig};
-use certstream_server_rust::filter::FilterHub;
 use certstream_server_rust::deflate::DeflateHub;
+use certstream_server_rust::filter::FilterHub;
 use certstream_server_rust::middleware::ConnectionLimiter;
 use certstream_server_rust::models::PreSerializedMessage;
 use certstream_server_rust::sse::handle_sse_stream;
-use certstream_server_rust::websocket::{handle_lite_stream, latest_json, AppState, ConnectionCounter};
+use certstream_server_rust::websocket::{
+    AppState, ConnectionCounter, handle_lite_stream, latest_json,
+};
 use tokio::sync::broadcast;
+use tokio_tungstenite::tungstenite::Utf8Bytes;
 use tokio_util::sync::CancellationToken;
 
 /// Smaller than any real deployment so a burst overruns it immediately —
@@ -252,8 +254,10 @@ async fn websocket_subscriber_over_its_drop_budget_is_disconnected() {
 async fn loss_in_the_compressor_counts_against_the_drop_budget() {
     let h = Harness::start().await;
 
-    let request = ws_request(h.addr)
-        .replace("\r\n\r\n", "\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n");
+    let request = ws_request(h.addr).replace(
+        "\r\n\r\n",
+        "\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n",
+    );
     let mut sock = connect(h.addr, &request);
     let head = read_response_head(&mut sock);
     assert!(head.contains("permessage-deflate"), "got:\n{head}");
@@ -534,7 +538,10 @@ async fn an_oversized_client_message_closes_the_connection() {
     })
     .await
     .unwrap();
-    assert!(closed, "the connection must end instead of buffering the message");
+    assert!(
+        closed,
+        "the connection must end instead of buffering the message"
+    );
     let too_big = 1009u16.to_be_bytes();
     assert!(
         after.windows(4).any(|w| w[0] == 0x88 && w[2..] == too_big),
@@ -550,13 +557,17 @@ async fn an_oversized_client_frame_is_refused_from_its_header() {
 
     let mut sock = connect(h.addr, &ws_request(h.addr));
     assert!(read_response_head(&mut sock).starts_with("HTTP/1.1 101"));
-    sock.write_all(&client_frame(0x81, 10_000_000)[..14]).unwrap();
+    sock.write_all(&client_frame(0x81, 10_000_000)[..14])
+        .unwrap();
 
     let (_, closed) =
         tokio::task::spawn_blocking(move || read_until_end(&mut sock, Duration::from_secs(3)))
             .await
             .unwrap();
-    assert!(closed, "a 10 MB frame must be refused before it is received");
+    assert!(
+        closed,
+        "a 10 MB frame must be refused before it is received"
+    );
 }
 
 /// A client that closes properly is owed a Close frame back. Without one its
@@ -567,13 +578,17 @@ async fn a_client_close_is_answered_with_a_close() {
     let mut sock = connect(h.addr, &ws_request(h.addr));
     assert!(read_response_head(&mut sock).starts_with("HTTP/1.1 101"));
 
-    sock.write_all(&[0x88, 0x82, 0, 0, 0, 0, 0x03, 0xE8]).unwrap();
+    sock.write_all(&[0x88, 0x82, 0, 0, 0, 0, 0x03, 0xE8])
+        .unwrap();
     let (received, closed) =
         tokio::task::spawn_blocking(move || read_until_end(&mut sock, Duration::from_secs(3)))
             .await
             .unwrap();
     assert!(closed);
-    assert!(received.ends_with(&[0x88, 0x02, 0x03, 0xE8]), "got {received:?}");
+    assert!(
+        received.ends_with(&[0x88, 0x02, 0x03, 0xE8]),
+        "got {received:?}"
+    );
 }
 
 /// Whoever negotiates permessage-deflate may compress what it sends, and
@@ -607,8 +622,14 @@ async fn a_compressed_client_message_is_ignored() {
             .await
             .unwrap();
     assert!(closed);
-    assert!(received.windows(3).any(|w| w == [0x8A, 0x01, b'p']), "no pong in {received:?}");
-    assert!(received.ends_with(&[0x88, 0x02, 0x03, 0xE8]), "got {received:?}");
+    assert!(
+        received.windows(3).any(|w| w == [0x8A, 0x01, b'p']),
+        "no pong in {received:?}"
+    );
+    assert!(
+        received.ends_with(&[0x88, 0x02, 0x03, 0xE8]),
+        "got {received:?}"
+    );
 }
 
 /// The size limit applies to a compressed message as well, and without the
@@ -626,7 +647,10 @@ async fn a_compressed_client_message_is_held_to_the_same_rules() {
         assert!(read_response_head(&mut sock).starts_with("HTTP/1.1 101"));
         sock.write_all(frame).unwrap();
         let end = move || read_until_end(&mut sock, Duration::from_secs(3)).1;
-        assert!(tokio::task::spawn_blocking(end).await.unwrap(), "still open: {request}");
+        assert!(
+            tokio::task::spawn_blocking(end).await.unwrap(),
+            "still open: {request}"
+        );
     }
 }
 
@@ -636,7 +660,9 @@ async fn a_compressed_client_message_is_held_to_the_same_rules() {
 async fn latest_json_returns_recent_lite_messages() {
     let h = Harness::start().await;
     let get = |addr| async move {
-        let body = reqwest::get(format!("http://{addr}/latest.json")).await.unwrap();
+        let body = reqwest::get(format!("http://{addr}/latest.json"))
+            .await
+            .unwrap();
         body.json::<serde_json::Value>().await.unwrap()
     };
     assert_eq!(get(h.addr).await, serde_json::json!({"messages": []}));

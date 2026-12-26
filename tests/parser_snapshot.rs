@@ -25,11 +25,11 @@
 //!     each regen. Live CT fixtures are stable across regens iff the CT logs
 //!     still hold the same entries (they do for at least their MMD).
 
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use certstream_server_rust::config::StreamConfig;
 use certstream_server_rust::ct::{
-    parse_certificate, parse_certificate_with_options, parse_leaf_input,
-    parse_leaf_input_with_options, ParseOptions,
+    ParseOptions, parse_certificate, parse_certificate_with_options, parse_leaf_input,
+    parse_leaf_input_with_options,
 };
 use certstream_server_rust::models::{
     CertificateData, CertificateMessage, ChainCert, LeafCert, PreSerializedMessage, Source,
@@ -234,7 +234,10 @@ fn snapshot_live_ct_corpus_matches() {
             name: Arc::from(f.log_name.as_str()),
             url: Arc::from(f.log_url.as_str()),
         });
-        let cert_link = format!("{}ct/v1/get-entries?start={}&end={}", f.log_url, f.cert_index, f.cert_index);
+        let cert_link = format!(
+            "{}ct/v1/get-entries?start={}&end={}",
+            f.log_url, f.cert_index, f.cert_index
+        );
         let msg = build_msg(
             parsed.leaf_cert,
             Some(chain),
@@ -316,10 +319,8 @@ fn parse_extensions_skip_preserves_domains_only_live_ct() {
         parse_extensions: false,
     };
     for f in &fixtures {
-        let parsed =
-            parse_leaf_input_with_options(&f.leaf_input, &f.extra_data, opts_skip).unwrap_or_else(
-                || panic!("parse_leaf_input_with_options None for {}", f.name),
-            );
+        let parsed = parse_leaf_input_with_options(&f.leaf_input, &f.extra_data, opts_skip)
+            .unwrap_or_else(|| panic!("parse_leaf_input_with_options None for {}", f.name));
         let chain = parsed.parse_chain();
         let source = Arc::new(Source {
             log_id: None,
@@ -356,8 +357,7 @@ fn parse_extensions_skip_preserves_domains_only_live_ct() {
 #[ignore = "writes fixture files; refresh corpus by invoking explicitly"]
 fn regenerate_synthetic_fixtures() {
     use rcgen::{
-        CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
-        SanType,
+        CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType,
     };
 
     fn finalize(name: &str, der: Vec<u8>, sub_ts: f64) -> SyntheticFixture {
@@ -392,14 +392,19 @@ fn regenerate_synthetic_fixtures() {
     fn rich(name_cn: &str, sans: Vec<SanType>, is_ca: bool, key: KeyPair) -> Vec<u8> {
         let mut params = CertificateParams::default();
         params.distinguished_name.push(DnType::CommonName, name_cn);
-        params.distinguished_name.push(DnType::OrganizationName, "Acme Snapshot Org");
+        params
+            .distinguished_name
+            .push(DnType::OrganizationName, "Acme Snapshot Org");
         params.distinguished_name.push(DnType::CountryName, "US");
         params.subject_alt_names = sans;
         if is_ca {
             params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
             params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         } else {
-            params.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyEncipherment];
+            params.key_usages = vec![
+                KeyUsagePurpose::DigitalSignature,
+                KeyUsagePurpose::KeyEncipherment,
+            ];
             params.extended_key_usages = vec![
                 ExtendedKeyUsagePurpose::ServerAuth,
                 ExtendedKeyUsagePurpose::ClientAuth,
@@ -442,7 +447,10 @@ fn regenerate_synthetic_fixtures() {
     // 4. IDN punycode SAN
     fixtures.push(finalize(
         "04_idn_punycode_san",
-        simple_sans(vec!["xn--bcher-kva.example.test", "xn--80akhbyknj4f.example.test"]),
+        simple_sans(vec![
+            "xn--bcher-kva.example.test",
+            "xn--80akhbyknj4f.example.test",
+        ]),
         base_ts + 3.0,
     ));
 
@@ -495,9 +503,15 @@ fn regenerate_synthetic_fixtures() {
     {
         let key = KeyPair::generate().expect("keypair");
         let mut params = CertificateParams::default();
-        params.distinguished_name.push(DnType::CommonName, "cn-only.example.test");
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "cn-only.example.test");
         let cert = params.self_signed(&key).expect("cn-only self_signed");
-        fixtures.push(finalize("08_cn_only_no_san", cert.der().to_vec(), base_ts + 7.0));
+        fixtures.push(finalize(
+            "08_cn_only_no_san",
+            cert.der().to_vec(),
+            base_ts + 7.0,
+        ));
     }
 
     // 9. CA cert (basicConstraints CA:TRUE)
@@ -532,7 +546,9 @@ fn regenerate_synthetic_fixtures() {
         let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("ecdsa p384");
         let der = rich(
             "ecdsa-p384.example.test",
-            vec![SanType::DnsName("ecdsa-p384.example.test".try_into().unwrap())],
+            vec![SanType::DnsName(
+                "ecdsa-p384.example.test".try_into().unwrap(),
+            )],
             false,
             key,
         );
@@ -641,10 +657,7 @@ async fn fetch_log_window(
     // Pull from ~50 behind the head so the entries are stable across retries.
     let start = tree_size.saturating_sub(50);
     let end = start + want as u64 - 1;
-    let entries_url = format!(
-        "{}ct/v1/get-entries?start={}&end={}",
-        log_url, start, end
-    );
+    let entries_url = format!("{}ct/v1/get-entries?start={}&end={}", log_url, start, end);
     let entries: serde_json::Value = client
         .get(&entries_url)
         .send()
@@ -668,7 +681,10 @@ async fn fetch_log_window(
         let parsed = match parse_leaf_input(&leaf_input, &extra_data) {
             Some(p) => p,
             None => {
-                eprintln!("    {} entry {}: parse_leaf_input returned None, skipping", slug, cert_index);
+                eprintln!(
+                    "    {} entry {}: parse_leaf_input returned None, skipping",
+                    slug, cert_index
+                );
                 continue;
             }
         };

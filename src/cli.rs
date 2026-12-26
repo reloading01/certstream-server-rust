@@ -165,7 +165,15 @@ mod tests {
     #[test]
     fn a_complete_backfill_invocation_parses() {
         let parsed = parse_backfill(&args(&[
-            "--backfill", "--log", "argon", "--start", "10", "--end", "20", "--out", "x.jsonl",
+            "--backfill",
+            "--log",
+            "argon",
+            "--start",
+            "10",
+            "--end",
+            "20",
+            "--out",
+            "x.jsonl",
         ]))
         .unwrap();
         assert_eq!(parsed.log, "argon");
@@ -175,13 +183,28 @@ mod tests {
 
     #[test]
     fn stdout_is_the_default_and_dash_means_stdout() {
-        let implicit =
-            parse_backfill(&args(&["--backfill", "--log", "a", "--start", "0", "--end", "1"]))
-                .unwrap();
+        let implicit = parse_backfill(&args(&[
+            "--backfill",
+            "--log",
+            "a",
+            "--start",
+            "0",
+            "--end",
+            "1",
+        ]))
+        .unwrap();
         assert!(implicit.out.is_none());
 
         let explicit = parse_backfill(&args(&[
-            "--backfill", "--log", "a", "--start", "0", "--end", "1", "--out", "-",
+            "--backfill",
+            "--log",
+            "a",
+            "--start",
+            "0",
+            "--end",
+            "1",
+            "--out",
+            "-",
         ]))
         .unwrap();
         assert!(explicit.out.is_none());

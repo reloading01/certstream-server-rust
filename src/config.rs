@@ -213,9 +213,8 @@ fn is_log_filter(filter: &str) -> bool {
         .map(str::trim)
         .filter(|d| !d.is_empty() && !d.contains(['=', '[']))
         .collect();
-    let known = |d: &&str| {
-        d.parse::<LevelFilter>().is_ok() || d.starts_with("certstream_server_rust")
-    };
+    let known =
+        |d: &&str| d.parse::<LevelFilter>().is_ok() || d.starts_with("certstream_server_rust");
     EnvFilter::try_new(filter).is_ok() && (bare.is_empty() || bare.iter().any(known))
 }
 
@@ -2260,7 +2259,10 @@ port: 9090
             ("ct prod", false),
         ] {
             let yaml = format!("nats: {{enabled: true, subject_prefix: '{prefix}'}}");
-            let errors = Config::from_yaml(&yaml).validate().err().unwrap_or_default();
+            let errors = Config::from_yaml(&yaml)
+                .validate()
+                .err()
+                .unwrap_or_default();
             assert_eq!(
                 errors.iter().all(|e| e.field != "nats.subject_prefix"),
                 valid,
@@ -2430,7 +2432,10 @@ port: 9090
 
     #[test]
     fn test_validate_zero_port() {
-        let config = Config { port: 0, ..test_config() };
+        let config = Config {
+            port: 0,
+            ..test_config()
+        };
         let result = config.validate();
         assert!(result.is_err());
         let errors = result.unwrap_err();
@@ -2439,7 +2444,10 @@ port: 9090
 
     #[test]
     fn test_validate_zero_buffer_size() {
-        let config = Config { buffer_size: 0, ..test_config() };
+        let config = Config {
+            buffer_size: 0,
+            ..test_config()
+        };
         let result = config.validate();
         assert!(result.is_err());
         let errors = result.unwrap_err();
@@ -2530,9 +2538,18 @@ start_overlap_leaves: 1024
     #[test]
     fn names_tiles_requires_domains_only_to_be_the_sole_stream() {
         for streams in [
-            StreamConfig { full: true, ..domains_only() },
-            StreamConfig { lite: true, ..domains_only() },
-            StreamConfig { v2: true, ..domains_only() },
+            StreamConfig {
+                full: true,
+                ..domains_only()
+            },
+            StreamConfig {
+                lite: true,
+                ..domains_only()
+            },
+            StreamConfig {
+                v2: true,
+                ..domains_only()
+            },
         ] {
             assert!(
                 names_mode(false, streams).validate().is_err(),
@@ -2553,9 +2570,11 @@ start_overlap_leaves: 1024
         let result = config.validate();
         assert!(result.is_err());
         let errors = result.unwrap_err();
-        assert!(errors
-            .iter()
-            .any(|e| e.field == "ct_log.start_overlap_leaves"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.field == "ct_log.start_overlap_leaves")
+        );
     }
 
     #[test]
@@ -2570,9 +2589,11 @@ start_overlap_leaves: 1024
         assert!(at(0).validate().is_ok());
         assert!(at(MAX_PARTIAL_TILE_WAIT_SECS).validate().is_ok());
         let errors = at(MAX_PARTIAL_TILE_WAIT_SECS + 1).validate().unwrap_err();
-        assert!(errors
-            .iter()
-            .any(|e| e.field == "ct_log.partial_tile_wait_secs"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.field == "ct_log.partial_tile_wait_secs")
+        );
     }
 
     #[test]
@@ -2586,12 +2607,24 @@ start_overlap_leaves: 1024
             ..test_config()
         };
         assert!(with(0, 0).validate().is_ok());
-        assert!(with(MIN_CATCHUP_LAG_ENTRIES, MIN_CATCHUP_LAG_SECS).validate().is_ok());
+        assert!(
+            with(MIN_CATCHUP_LAG_ENTRIES, MIN_CATCHUP_LAG_SECS)
+                .validate()
+                .is_ok()
+        );
         let errors = with(MIN_CATCHUP_LAG_ENTRIES - 1, MIN_CATCHUP_LAG_SECS - 1)
             .validate()
             .unwrap_err();
-        assert!(errors.iter().any(|e| e.field == "ct_log.max_catchup_lag_entries"));
-        assert!(errors.iter().any(|e| e.field == "ct_log.max_catchup_lag_secs"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.field == "ct_log.max_catchup_lag_entries")
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.field == "ct_log.max_catchup_lag_secs")
+        );
     }
 
     #[test]

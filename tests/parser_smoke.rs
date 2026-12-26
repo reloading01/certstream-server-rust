@@ -22,11 +22,11 @@ fn random_bytes_return_none_not_panic() {
     // exercise different reject paths on.
     let cases: &[&[u8]] = &[
         b"\x00",
-        b"\x30\x00",                                    // empty SEQUENCE
-        b"\x30\x82\xff\xff",                             // length larger than buffer
+        b"\x30\x00",         // empty SEQUENCE
+        b"\x30\x82\xff\xff", // length larger than buffer
         b"not-a-cert-at-all",
         &[0xff; 32],
-        &[0x30, 0x82, 0x00, 0x10, 0x01, 0x02, 0x03],   // truncated body
+        &[0x30, 0x82, 0x00, 0x10, 0x01, 0x02, 0x03], // truncated body
     ];
     for (i, data) in cases.iter().enumerate() {
         assert!(
@@ -45,8 +45,8 @@ fn round_trips_a_self_signed_cert() {
     // Generate a self-signed cert via rcgen and confirm the parser produces
     // a populated `LeafCert` for well-formed input. The SAN "integration.test"
     // lands in the all_domains field; the subject CN is rcgen's default.
-    let cert = rcgen::generate_simple_self_signed(vec!["integration.test".into()])
-        .expect("rcgen failed");
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["integration.test".into()]).expect("rcgen failed");
     let der = cert.cert.der().to_vec();
 
     let parsed = parse_certificate(&der, true).expect("valid DER must parse");
@@ -58,7 +58,10 @@ fn round_trips_a_self_signed_cert() {
     );
 
     assert!(
-        parsed.all_domains.iter().any(|d: &String| d == "integration.test"),
+        parsed
+            .all_domains
+            .iter()
+            .any(|d: &String| d == "integration.test"),
         "all_domains must surface the SAN, got {:?}",
         parsed.all_domains
     );
@@ -67,7 +70,11 @@ fn round_trips_a_self_signed_cert() {
     // (20 bytes → 40 hex chars + 19 colons = 59 chars). This is the canonical
     // CT log presentation and several certstream clients parse it as-is.
     let fp: &str = parsed.fingerprint.as_ref();
-    assert_eq!(fp.len(), 59, "SHA-1 fingerprint must be colon-separated hex");
+    assert_eq!(
+        fp.len(),
+        59,
+        "SHA-1 fingerprint must be colon-separated hex"
+    );
     assert!(fp.chars().all(|c| c.is_ascii_hexdigit() || c == ':'));
     assert_eq!(fp.matches(':').count(), 19);
 }

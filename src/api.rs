@@ -1,14 +1,14 @@
 use axum::{
+    Json,
     extract::{Path, State},
     http::StatusCode,
     response::IntoResponse,
-    Json,
 };
 use dashmap::DashMap;
 use serde::Serialize;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
@@ -150,9 +150,12 @@ impl CertificateCache {
 
         // Indexed before it enters the queue, so a lookup never misses a
         // certificate that is already queued.
-        self.hash_index.insert(normalize_hash(&cert.leaf.sha256), Arc::clone(&cert));
-        self.hash_index.insert(normalize_hash(&cert.leaf.sha1), Arc::clone(&cert));
-        self.hash_index.insert(normalize_hash(&cert.leaf.fingerprint), Arc::clone(&cert));
+        self.hash_index
+            .insert(normalize_hash(&cert.leaf.sha256), Arc::clone(&cert));
+        self.hash_index
+            .insert(normalize_hash(&cert.leaf.sha1), Arc::clone(&cert));
+        self.hash_index
+            .insert(normalize_hash(&cert.leaf.fingerprint), Arc::clone(&cert));
 
         // Lock only the VecDeque for queue management, not for hash_index operations.
         let evicted = {
@@ -177,7 +180,8 @@ impl CertificateCache {
                 normalize_hash(&old.leaf.sha1),
                 normalize_hash(&old.leaf.fingerprint),
             ] {
-                self.hash_index.remove_if(&key, |_, current| Arc::ptr_eq(current, &old));
+                self.hash_index
+                    .remove_if(&key, |_, current| Arc::ptr_eq(current, &old));
             }
         }
     }
@@ -264,17 +268,20 @@ impl LogTracker {
 
     pub fn register(&self, name: String, url: String, operator: String) {
         last_success_gauge(&name).set(0.0);
-        self.logs.insert(url.clone(), TrackedLog {
-            name,
-            url,
-            operator,
-            current_index: 0,
-            tree_size: 0,
-            health: Arc::new(LogHealth::new()),
-            earlier_success: None,
-            registered_at: chrono::Utc::now().timestamp(),
-            silent_after_secs: SILENT_AFTER_SECS,
-        });
+        self.logs.insert(
+            url.clone(),
+            TrackedLog {
+                name,
+                url,
+                operator,
+                current_index: 0,
+                tree_size: 0,
+                health: Arc::new(LogHealth::new()),
+                earlier_success: None,
+                registered_at: chrono::Utc::now().timestamp(),
+                silent_after_secs: SILENT_AFTER_SECS,
+            },
+        );
     }
 
     /// Hand over a watcher's health once it knows whether it can read its log.
@@ -530,7 +537,10 @@ mod tests {
 
         // Lookup without colons should also match
         let found2 = cache.get_by_hash("AABBCCDD");
-        assert!(found2.is_some(), "plain hex lookup should succeed after colon normalization");
+        assert!(
+            found2.is_some(),
+            "plain hex lookup should succeed after colon normalization"
+        );
     }
 
     #[test]
@@ -544,7 +554,10 @@ mod tests {
         assert!(found.is_some(), "mixed case lookup should succeed");
 
         let found2 = cache.get_by_hash("AABBCCDD");
-        assert!(found2.is_some(), "uppercase lookup for mixed-case stored hash should succeed");
+        assert!(
+            found2.is_some(),
+            "uppercase lookup for mixed-case stored hash should succeed"
+        );
     }
 
     #[test]
@@ -624,13 +637,28 @@ mod tests {
         assert_eq!(cache.len(), 2, "len should stay at capacity after eviction");
 
         // The evicted cert should no longer be findable by any of its hashes
-        assert!(cache.get_by_hash("AAAA").is_none(), "evicted sha256 should be gone");
-        assert!(cache.get_by_hash("BBBB").is_none(), "evicted sha1 should be gone");
-        assert!(cache.get_by_hash("CCCC").is_none(), "evicted fingerprint should be gone");
+        assert!(
+            cache.get_by_hash("AAAA").is_none(),
+            "evicted sha256 should be gone"
+        );
+        assert!(
+            cache.get_by_hash("BBBB").is_none(),
+            "evicted sha1 should be gone"
+        );
+        assert!(
+            cache.get_by_hash("CCCC").is_none(),
+            "evicted fingerprint should be gone"
+        );
 
         // The remaining certs should still be findable
-        assert!(cache.get_by_hash("DDDD").is_some(), "second entry should remain");
-        assert!(cache.get_by_hash("1111").is_some(), "third entry should remain");
+        assert!(
+            cache.get_by_hash("DDDD").is_some(),
+            "second entry should remain"
+        );
+        assert!(
+            cache.get_by_hash("1111").is_some(),
+            "third entry should remain"
+        );
     }
 
     #[test]
@@ -640,8 +668,14 @@ mod tests {
         assert!(cache.get_by_hash("FIRST").is_some());
 
         cache.push(make_cert("SECOND", "S1", "SP1"));
-        assert!(cache.get_by_hash("FIRST").is_none(), "old cert must not be findable after eviction");
-        assert!(cache.get_by_hash("SECOND").is_some(), "new cert must be findable");
+        assert!(
+            cache.get_by_hash("FIRST").is_none(),
+            "old cert must not be findable after eviction"
+        );
+        assert!(
+            cache.get_by_hash("SECOND").is_some(),
+            "new cert must be findable"
+        );
     }
 
     #[test]
@@ -861,6 +895,9 @@ mod tests {
     fn server_stats_uptime_seconds_returns_reasonable_value() {
         let stats = ServerStats::new();
         let uptime = stats.uptime_seconds();
-        assert!(uptime < 2, "uptime should be less than 2 seconds right after creation, got {uptime}");
+        assert!(
+            uptime < 2,
+            "uptime should be less than 2 seconds right after creation, got {uptime}"
+        );
     }
 }

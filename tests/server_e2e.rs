@@ -281,7 +281,11 @@ async fn both_status_pages_count_the_open_streams() {
     let (_lite, _) = tokio_tungstenite::client_async(format!("ws://{addr}/"), tcp)
         .await
         .unwrap();
-    let _sse = server.client.get(format!("{}/sse", server.base)).send().await;
+    let _sse = server
+        .client
+        .get(format!("{}/sse", server.base))
+        .send()
+        .await;
 
     let page = async |path: &str| {
         let response = server.client.get(format!("{}{path}", server.base));
@@ -289,8 +293,7 @@ async fn both_status_pages_count_the_open_streams() {
     };
     let start = Instant::now();
     loop {
-        let deep: serde_json::Value =
-            serde_json::from_str(&page("/health/deep").await).unwrap();
+        let deep: serde_json::Value = serde_json::from_str(&page("/health/deep").await).unwrap();
         let stats: serde_json::Value = serde_json::from_str(&page("/api/stats").await).unwrap();
         let counts = (&deep["active_connections"], &stats["connections"]["total"]);
         if counts == (&2.into(), &2.into()) {
@@ -325,7 +328,9 @@ fn a_missing_user_agent_is_warned_about_once() {
         let output = command.output().unwrap();
         let log = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
         assert_eq!(output.status.code(), Some(1), "has no log to watch: {log}");
-        let lines = log.lines().filter(|line| line.contains("user_agent is not set"));
+        let lines = log
+            .lines()
+            .filter(|line| line.contains("user_agent is not set"));
         assert_eq!(lines.count(), warnings, "{name}: {log}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -362,7 +367,10 @@ async fn a_stopping_server_sends_every_websocket_client_a_close() {
         let mut received = Vec::new();
         let read = client.read_to_end(&mut received);
         let _ = tokio::time::timeout(Duration::from_secs(5), read).await;
-        closed += received.windows(4).filter(|w| w[0] == 0x88 && w[2..] == going_away).count();
+        closed += received
+            .windows(4)
+            .filter(|w| w[0] == 0x88 && w[2..] == going_away)
+            .count();
     }
     assert_eq!(closed, clients.len());
     assert_eq!(server.child.0.wait().unwrap().code(), Some(0));

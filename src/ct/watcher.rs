@@ -590,7 +590,12 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                 health.record_success(config.healthy_threshold);
             }
             tracker.update(&base_url, current_index, tree_size);
-            sleep(super::idle_poll_delay(poll_interval, unchanged_polls, poll_interval * 4)).await;
+            sleep(super::idle_poll_delay(
+                poll_interval,
+                unchanged_polls,
+                poll_interval * 4,
+            ))
+            .await;
             unchanged_polls = unchanged_polls.saturating_add(1);
             continue;
         }
@@ -611,7 +616,8 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
             super::note_skipped(&log_name, &source_id, current_index, target);
             if let Some(sink) = &nats {
                 let log_key: Arc<str> = Arc::from(base_url.as_str());
-                sink.acks.record_skipped_range(&log_key, current_index, target);
+                sink.acks
+                    .record_skipped_range(&log_key, current_index, target);
             }
             current_index = target;
             state_manager.update_index(&base_url, current_index, tree_size);
@@ -913,7 +919,8 @@ pub async fn run_watcher_with_cache(log: CtLog, ctx: WatcherContext) {
                             job_tracker.update(&job_base_url, next_index, tree_size);
                             (max_index_seen, durable, skipped, newest_submission)
                         });
-                        let (max_index_seen, durable, skipped, newest_submission) = match join.await {
+                        let (max_index_seen, durable, skipped, newest_submission) = match join.await
+                        {
                             Ok(v) => v,
                             // Re-raise worker panics so the supervisor's
                             // catch_unwind recovery path in main.rs still fires.
@@ -1007,7 +1014,14 @@ mod tests {
     #[test]
     fn window_follows_a_short_response_and_rebuilds() {
         let (mut window, mut streak) = (1024, 5);
-        assert!(adapt_window(&mut window, &mut streak, 160, 1024, 1024, true));
+        assert!(adapt_window(
+            &mut window,
+            &mut streak,
+            160,
+            1024,
+            1024,
+            true
+        ));
         assert_eq!((window, streak), (160, 0));
     }
 
@@ -1040,7 +1054,14 @@ mod tests {
         }
         assert_eq!(window, 1024);
         assert!(rebuilds < 40, "{rebuilds} rebuilds");
-        assert!(!adapt_window(&mut window, &mut streak, 1024, 1024, 1024, true));
+        assert!(!adapt_window(
+            &mut window,
+            &mut streak,
+            1024,
+            1024,
+            1024,
+            true
+        ));
     }
 
     /// Reads `from..to` the way the drain loop does, one request at a time,
@@ -1073,7 +1094,10 @@ mod tests {
         for from in [0, 64, 137, 255, 328_950_000] {
             let (requests, boundary) = read_all(paged_at(256), from, from + 100_000);
             assert_eq!(boundary.unit, 256);
-            assert!(requests <= 100_000 / 256 + 4, "{requests} requests from {from}");
+            assert!(
+                requests <= 100_000 / 256 + 4,
+                "{requests} requests from {from}"
+            );
         }
     }
 
@@ -1127,7 +1151,10 @@ mod tests {
 
     #[test]
     fn requests_stop_at_the_boundary_and_at_the_head() {
-        let page = PageBoundary { unit: 256, ..Default::default() };
+        let page = PageBoundary {
+            unit: 256,
+            ..Default::default()
+        };
         assert_eq!(page.request_end(240, 1024, 10_000), 255);
         assert_eq!(page.request_end(256, 1024, 10_000), 511);
         assert_eq!(page.request_end(256, 100, 10_000), 355);

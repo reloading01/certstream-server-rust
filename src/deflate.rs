@@ -9,8 +9,8 @@
 //! received, which is the only thing its decompressor's window has to agree
 //! with.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use flate2::{Compress, Compression, FlushCompress};
@@ -261,7 +261,9 @@ mod tests {
         PreSerializedMessage {
             full: Utf8Bytes::from_static(""),
             lite: Utf8Bytes::from(lite),
-            domains_only: Utf8Bytes::from(format!(r#"{{"message_type":"dns_entries","data":["host{i}.example.com"]}}"#)),
+            domains_only: Utf8Bytes::from(format!(
+                r#"{{"message_type":"dns_entries","data":["host{i}.example.com"]}}"#
+            )),
             v2: Utf8Bytes::from_static(""),
             leaf: None,
         }
@@ -275,7 +277,8 @@ mod tests {
         let start = d.total_in();
         loop {
             let consumed = (d.total_in() - start) as usize;
-            d.decompress_vec(&input[consumed..], &mut out, FlushDecompress::Sync).unwrap();
+            d.decompress_vec(&input[consumed..], &mut out, FlushDecompress::Sync)
+                .unwrap();
             if (d.total_in() - start) as usize == input.len() && out.len() < out.capacity() {
                 break;
             }
@@ -296,8 +299,13 @@ mod tests {
             .collect();
 
         for (format, pick) in [
-            (Format::Lite, (|m: &PreSerializedMessage| m.lite.to_string()) as fn(&_) -> _),
-            (Format::DomainsOnly, |m: &PreSerializedMessage| m.domains_only.to_string()),
+            (
+                Format::Lite,
+                (|m: &PreSerializedMessage| m.lite.to_string()) as fn(&_) -> _,
+            ),
+            (Format::DomainsOnly, |m: &PreSerializedMessage| {
+                m.domains_only.to_string()
+            }),
         ] {
             let mut d = Decompress::new(false);
             let mut synced = false;
@@ -314,7 +322,11 @@ mod tests {
                 if !synced {
                     continue;
                 }
-                assert_eq!(inflate(&mut d, enc.payload(format)), pick(original), "message {i}");
+                assert_eq!(
+                    inflate(&mut d, enc.payload(format)),
+                    pick(original),
+                    "message {i}"
+                );
                 decoded += 1;
             }
             // 128..300 after joining, then 384..700 after the loss.
@@ -334,7 +346,12 @@ mod tests {
                 encoder.encode(&m, [false, true, false, false]).boundary
             })
             .collect();
-        let at: Vec<_> = boundaries.iter().enumerate().filter(|(_, b)| **b).map(|(i, _)| i).collect();
+        let at: Vec<_> = boundaries
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| **b)
+            .map(|(i, _)| i)
+            .collect();
         assert_eq!(at, vec![0, 128, 200]);
     }
 
@@ -350,19 +367,26 @@ mod tests {
     fn negotiation_accepts_offers_the_shared_stream_can_honour() {
         assert!(negotiate(["permessage-deflate"]));
         assert!(negotiate(["permessage-deflate; client_max_window_bits"]));
-        assert!(negotiate(["permessage-deflate; client_max_window_bits=12; client_no_context_takeover"]));
+        assert!(negotiate([
+            "permessage-deflate; client_max_window_bits=12; client_no_context_takeover"
+        ]));
         assert!(negotiate(["permessage-deflate; server_max_window_bits=15"]));
         assert!(negotiate(["x-webkit-deflate-frame", "permessage-deflate"]));
-        assert!(negotiate(["permessage-deflate; server_max_window_bits=10, permessage-deflate"]));
+        assert!(negotiate([
+            "permessage-deflate; server_max_window_bits=10, permessage-deflate"
+        ]));
     }
 
     #[test]
     fn negotiation_rejects_offers_that_need_a_per_connection_compressor() {
         assert!(!negotiate([] as [&str; 0]));
-        assert!(!negotiate(["permessage-deflate; server_no_context_takeover"]));
-        assert!(!negotiate(["permessage-deflate; server_max_window_bits=10"]));
+        assert!(!negotiate([
+            "permessage-deflate; server_no_context_takeover"
+        ]));
+        assert!(!negotiate([
+            "permessage-deflate; server_max_window_bits=10"
+        ]));
         assert!(!negotiate(["permessage-deflate; something_new"]));
         assert!(!negotiate(["x-webkit-deflate-frame"]));
     }
 }
-

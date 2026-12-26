@@ -1,8 +1,8 @@
-use tokio_tungstenite::tungstenite::Utf8Bytes;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::sync::Arc;
+use tokio_tungstenite::tungstenite::Utf8Bytes;
 
 use crate::config::StreamConfig;
 
@@ -118,15 +118,27 @@ impl Subject {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Extensions {
-    #[serde(rename = "authorityInfoAccess", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "authorityInfoAccess",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub authority_info_access: Option<String>,
-    #[serde(rename = "authorityKeyIdentifier", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "authorityKeyIdentifier",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub authority_key_identifier: Option<String>,
     #[serde(rename = "basicConstraints", skip_serializing_if = "Option::is_none")]
     pub basic_constraints: Option<String>,
-    #[serde(rename = "certificatePolicies", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "certificatePolicies",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub certificate_policies: Option<String>,
-    #[serde(rename = "ctlSignedCertificateTimestamp", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "ctlSignedCertificateTimestamp",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub ctl_signed_certificate_timestamp: Option<String>,
     #[serde(rename = "extendedKeyUsage", skip_serializing_if = "Option::is_none")]
     pub extended_key_usage: Option<String>,
@@ -134,7 +146,10 @@ pub struct Extensions {
     pub key_usage: Option<String>,
     #[serde(rename = "subjectAltName", skip_serializing_if = "Option::is_none")]
     pub subject_alt_name: Option<String>,
-    #[serde(rename = "subjectKeyIdentifier", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "subjectKeyIdentifier",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub subject_key_identifier: Option<String>,
     #[serde(rename = "ctlPoisonByte", skip_serializing_if = "is_false", default)]
     pub ctl_poison_byte: bool,
@@ -535,7 +550,13 @@ mod tests {
         let lite = serde_json::to_string(&msg.to_lite()).unwrap();
 
         for payload in [&full, &lite] {
-            for leaked in ["log_id", "operator", "log_type", "verification", "observed_at"] {
+            for leaked in [
+                "log_id",
+                "operator",
+                "log_type",
+                "verification",
+                "observed_at",
+            ] {
                 assert!(
                     !payload.contains(leaked),
                     "v1 payload leaked `{leaked}`:\n{payload}"
@@ -545,7 +566,11 @@ mod tests {
         // And the source object is still exactly {name, url}.
         let parsed: serde_json::Value = serde_json::from_str(&full).unwrap();
         let source = parsed["data"]["source"].as_object().unwrap();
-        assert_eq!(source.len(), 2, "v1 source must stay {{name, url}}: {source:?}");
+        assert_eq!(
+            source.len(),
+            2,
+            "v1 source must stay {{name, url}}: {source:?}"
+        );
     }
 
     /// `(log_id, index)` addresses the record at its source; the SHA-256
@@ -574,8 +599,14 @@ mod tests {
 
         let v2 = v2_of(&msg);
         assert_eq!(v2["data"]["entry"]["type"], "x509");
-        assert_eq!(v2["data"]["entry"]["observed_at"], "2023-11-14T22:13:20.500Z");
-        assert_eq!(v2["data"]["entry"]["submitted_at"], "2023-11-14T21:56:40.250Z");
+        assert_eq!(
+            v2["data"]["entry"]["observed_at"],
+            "2023-11-14T22:13:20.500Z"
+        );
+        assert_eq!(
+            v2["data"]["entry"]["submitted_at"],
+            "2023-11-14T21:56:40.250Z"
+        );
 
         msg.data.update_type = Cow::Borrowed("PrecertLogEntry");
         assert_eq!(v2_of(&msg)["data"]["entry"]["type"], "precert");
@@ -592,7 +623,10 @@ mod tests {
             inclusion: VerificationState::Unverified,
         };
         let v2 = v2_of(&msg);
-        assert_eq!(v2["data"]["verification"]["checkpoint_signature"], "verified");
+        assert_eq!(
+            v2["data"]["verification"]["checkpoint_signature"],
+            "verified"
+        );
         assert_eq!(v2["data"]["verification"]["inclusion"], "unverified");
 
         msg.data.verification.checkpoint_signature = VerificationState::NotApplicable;
@@ -614,7 +648,10 @@ mod tests {
 
         let off = PreSerializedMessage::from_certificate(
             &msg,
-            &StreamConfig { v2: false, ..StreamConfig::default() },
+            &StreamConfig {
+                v2: false,
+                ..StreamConfig::default()
+            },
             false,
         )
         .unwrap();
@@ -622,7 +659,10 @@ mod tests {
 
         let on = PreSerializedMessage::from_certificate(
             &msg,
-            &StreamConfig { v2: true, ..StreamConfig::default() },
+            &StreamConfig {
+                v2: true,
+                ..StreamConfig::default()
+            },
             false,
         )
         .unwrap();

@@ -284,7 +284,11 @@ pub fn subject_token(raw: &str) -> String {
             pending_sep = true;
         }
     }
-    if out.is_empty() { "unknown".to_string() } else { out }
+    if out.is_empty() {
+        "unknown".to_string()
+    } else {
+        out
+    }
 }
 
 /// Prove the new checkpoint's tree extends the last one this watcher verified.
@@ -1537,7 +1541,8 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
             super::note_skipped(&log_name, &source_id, current_index, target);
             if let Some(sink) = &nats {
                 let log_key: Arc<str> = Arc::from(base_url.as_str());
-                sink.acks.record_skipped_range(&log_key, current_index, target);
+                sink.acks
+                    .record_skipped_range(&log_key, current_index, target);
             }
             current_index = target;
             queued.clear();
@@ -1586,13 +1591,18 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
             while queued.len() < depth && next_unqueued < read_to {
                 let tile_index = next_unqueued / 256;
                 let entries_in_tile = ((tile_index + 1) * 256).min(read_to) - tile_index * 256;
-                let partial_width = if entries_in_tile < 256 { entries_in_tile } else { 0 };
+                let partial_width = if entries_in_tile < 256 {
+                    entries_in_tile
+                } else {
+                    0
+                };
                 let url = if want_names {
                     crate::ct::names_tiles::names_tile_url(&base_url, tile_index, partial_width)
                 } else {
                     tile_url(&base_url, 0, tile_index, partial_width)
                 };
-                let fetch = spawn_tile_fetch(&client, &rate_limiter, &url, timeout, &log.description);
+                let fetch =
+                    spawn_tile_fetch(&client, &rate_limiter, &url, timeout, &log.description);
                 queued.push_back(QueuedTile {
                     tile_index,
                     entries_in_tile,
@@ -1700,7 +1710,13 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                         queued.push_front(QueuedTile {
                             tile_index,
                             entries_in_tile,
-                            fetch: spawn_tile_fetch(&client, &rate_limiter, &url, timeout, &log.description),
+                            fetch: spawn_tile_fetch(
+                                &client,
+                                &rate_limiter,
+                                &url,
+                                timeout,
+                                &log.description,
+                            ),
                             url,
                             requested_at: std::time::Instant::now(),
                         });
@@ -1832,9 +1848,7 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                 let claims: Vec<(u64, Bytes)> = leaves
                     .iter()
                     .enumerate()
-                    .map(|(i, leaf)| {
-                        (tile_start_index + i as u64, leaf.timestamped_entry.clone())
-                    })
+                    .map(|(i, leaf)| (tile_start_index + i as u64, leaf.timestamped_entry.clone()))
                     .collect();
                 let reader = Arc::clone(reader);
                 let root = match crate::ct::merkle::parse_root_hash(&last_checkpoint_root) {
@@ -1861,8 +1875,7 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                             "source_id" => source_id.clone()
                         )
                         .increment(leaves.len() as u64);
-                        verification.inclusion =
-                            crate::models::VerificationState::Verified;
+                        verification.inclusion = crate::models::VerificationState::Verified;
                     }
                     // The tree could not be read, which is not evidence
                     // against the tile. Deliver it saying so, rather than
@@ -1881,8 +1894,7 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                             reason = %reason,
                             "inclusion proof unavailable"
                         );
-                        verification.inclusion =
-                            crate::models::VerificationState::Unverified;
+                        verification.inclusion = crate::models::VerificationState::Unverified;
                     }
                     crate::ct::merkle::Verdict::Mismatch(reason) => {
                         warn!(
@@ -1989,8 +2001,7 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
             let job_tracker = Arc::clone(&tracker);
             let full_stream_enabled = streams.full;
             // Identical for every leaf in the tile — format once.
-            let tile_cert_link =
-                format!("{}/tile/data/{}", base_url, encode_tile_path(tile_index));
+            let tile_cert_link = format!("{}/tile/data/{}", base_url, encode_tile_path(tile_index));
             let job_durable = nats.is_some();
             let job_nats_subject = nats_subject.clone().unwrap_or_default();
             let job_log_url: Arc<str> = Arc::from(base_url.as_str());
@@ -2206,15 +2217,24 @@ mod tests {
         let t62 = t0 + Duration::from_secs(62);
         assert_eq!(partial_tile_read_to(1024, wait, &mut since, t62), 1024);
         assert_eq!(partial_tile_read_to(1030, wait, &mut since, t62), 1024);
-        assert_eq!(partial_tile_read_to(1031, wait, &mut since, t0 + Duration::from_secs(121)), 1024);
-        assert_eq!(partial_tile_read_to(1031, wait, &mut since, t0 + Duration::from_secs(123)), 1031);
+        assert_eq!(
+            partial_tile_read_to(1031, wait, &mut since, t0 + Duration::from_secs(121)),
+            1024
+        );
+        assert_eq!(
+            partial_tile_read_to(1031, wait, &mut since, t0 + Duration::from_secs(123)),
+            1031
+        );
     }
 
     #[test]
     fn a_zero_wait_reads_partial_tiles_at_once() {
         let mut since = None;
         let now = std::time::Instant::now();
-        assert_eq!(partial_tile_read_to(808, Duration::ZERO, &mut since, now), 808);
+        assert_eq!(
+            partial_tile_read_to(808, Duration::ZERO, &mut since, now),
+            808
+        );
         assert!(since.is_none());
     }
 
@@ -2966,7 +2986,10 @@ mod tests {
             "test-log",
             "src-1",
         );
-        assert!(!outcome.accepted, "enforce mode must reject an invalid signature");
+        assert!(
+            !outcome.accepted,
+            "enforce mode must reject an invalid signature"
+        );
     }
 
     #[test]
@@ -2981,7 +3004,10 @@ mod tests {
             "test-log",
             "src-1",
         );
-        assert!(outcome.accepted, "warn mode must accept even an invalid signature");
+        assert!(
+            outcome.accepted,
+            "warn mode must accept even an invalid signature"
+        );
     }
 
     #[test]

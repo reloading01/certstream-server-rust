@@ -37,9 +37,9 @@ fn bad_tls_cert_path_no_panic() {
     let dir = empty_dir("bad-tls");
 
     let out = server(&dir)
-        .env("CERTSTREAM_PORT", "0")  // OS-assigned, irrelevant since TLS fails first
+        .env("CERTSTREAM_PORT", "0") // OS-assigned, irrelevant since TLS fails first
         .env("CERTSTREAM_TLS_CERT", "/this/does/not/exist/cert.pem")
-        .env("CERTSTREAM_TLS_KEY",  "/this/does/not/exist/key.pem")
+        .env("CERTSTREAM_TLS_KEY", "/this/does/not/exist/key.pem")
         .arg("--dry-run")
         .output()
         .expect("spawn");
@@ -156,7 +156,13 @@ fn a_signal_during_discovery_stops_the_server() {
     // The first catalog request shows that discovery is waiting.
     let _request = proxy.accept().unwrap();
     let pid = child.id().to_string();
-    assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
 
     let start = std::time::Instant::now();
     let status = loop {
@@ -519,7 +525,10 @@ async fn tls_server_starts_and_completes_a_handshake() {
 
     let client = reqwest::Client::builder()
         .add_root_certificate(reqwest::Certificate::from_pem(ca.pem().as_bytes()).unwrap())
-        .resolve("localhost", std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+        .resolve(
+            "localhost",
+            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        )
         .timeout(Duration::from_secs(2))
         .build()
         .unwrap();
@@ -535,7 +544,10 @@ async fn tls_server_starts_and_completes_a_handshake() {
             }
             panic!("the server exited ({status}) instead of serving TLS. stderr:\n{stderr}");
         }
-        if let Ok(resp) = client.get(format!("https://localhost:{port}/health")).send().await
+        if let Ok(resp) = client
+            .get(format!("https://localhost:{port}/health"))
+            .send()
+            .await
             && resp.status().is_success()
         {
             served = true;

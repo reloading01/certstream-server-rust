@@ -17,7 +17,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use tlog_tiles::{
-    check_tree, prove_tree, record_hash, stored_hash_index, Hash, Tile, TileHashReader, TileReader,
+    Hash, Tile, TileHashReader, TileReader, check_tree, prove_tree, record_hash, stored_hash_index,
 };
 use tracing::debug;
 
@@ -280,7 +280,7 @@ pub fn verify_inclusion(
         Err(e) => {
             return Verdict::Unavailable(format!(
                 "could not read leaf hashes from the signed tree: {e}"
-            ))
+            ));
         }
     };
 
@@ -346,7 +346,7 @@ pub fn parse_root_hash(base64: &str) -> Result<Hash, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tlog_tiles::{node_hash, HashReader};
+    use tlog_tiles::{HashReader, node_hash};
 
     /// A tiny in-memory tree so the verifier can be exercised without a
     /// network or a live log.
@@ -408,11 +408,10 @@ mod tests {
 
         // A log we cannot reach is unavailable, not a forgery. Run it off the
         // runtime worker, since the reader blocks on its fetches.
-        let verdict = tokio::task::spawn_blocking(move || {
-            verify_consistency(&reader, 2, older, 4, root)
-        })
-        .await
-        .unwrap();
+        let verdict =
+            tokio::task::spawn_blocking(move || verify_consistency(&reader, 2, older, 4, root))
+                .await
+                .unwrap();
         assert!(
             matches!(verdict, Verdict::Unavailable(_)),
             "unreachable tiles must not read as an integrity failure: {verdict:?}"
@@ -461,10 +460,7 @@ mod tests {
     /// be read. Its first W hashes are the partial tile.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_deleted_partial_tile_is_read_from_the_full_tile() {
-        let base = serve_tiles(|path| {
-            (!path.contains(".p/")).then(full_tile_bytes)
-        })
-        .await;
+        let base = serve_tiles(|path| (!path.contains(".p/")).then(full_tile_bytes)).await;
         let reader = HttpTileReader::new(
             &base,
             reqwest::Client::new(),

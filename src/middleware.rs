@@ -7,8 +7,8 @@ use axum::{
 };
 use dashmap::DashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use subtle::ConstantTimeEq;
 
 use crate::config::{AuthConfig, ConnectionLimitConfig};
@@ -176,8 +176,17 @@ impl AccountLimit {
     /// means the request carries no account limit.
     pub fn from_headers(headers: &HeaderMap) -> Option<Self> {
         let account = headers.get(Self::ACCOUNT_HEADER)?.to_str().ok()?.trim();
-        let max = headers.get(Self::MAX_HEADER)?.to_str().ok()?.trim().parse().ok()?;
-        (!account.is_empty()).then(|| Self { account: account.to_owned(), max })
+        let max = headers
+            .get(Self::MAX_HEADER)?
+            .to_str()
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        (!account.is_empty()).then(|| Self {
+            account: account.to_owned(),
+            max,
+        })
     }
 }
 
@@ -202,7 +211,10 @@ impl IntoResponse for Rejection {
 }
 
 impl ConnectionLimiter {
-    pub fn new(config: ConnectionLimitConfig, hot_reload: Option<Arc<HotReloadManager>>) -> Arc<Self> {
+    pub fn new(
+        config: ConnectionLimitConfig,
+        hot_reload: Option<Arc<HotReloadManager>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             hot_reload,
             fallback_config: config,
@@ -232,11 +244,15 @@ impl ConnectionLimiter {
         account: Option<AccountLimit>,
     ) -> Result<ConnectionGuard, Rejection> {
         if let Some(limit) = &account {
-            let mut open = self.per_account_connections.entry(limit.account.clone()).or_insert(0);
+            let mut open = self
+                .per_account_connections
+                .entry(limit.account.clone())
+                .or_insert(0);
             if *open >= limit.max {
                 drop(open);
                 // A limit of 0 leaves the entry this call created at zero.
-                self.per_account_connections.remove_if(&limit.account, |_, open| *open == 0);
+                self.per_account_connections
+                    .remove_if(&limit.account, |_, open| *open == 0);
                 metrics::counter!("certstream_account_limit_rejected").increment(1);
                 tracing::info!(account = %limit.account, max = limit.max, ip = %ip, "account connection limit reached");
                 return Err(Rejection::Account(limit.max));
@@ -260,10 +276,11 @@ impl ConnectionLimiter {
 
     /// Decrements an account's count and drops the entry at zero.
     fn release_account(&self, account: &str) {
-        self.per_account_connections.remove_if_mut(account, |_, open| {
-            *open = open.saturating_sub(1);
-            *open == 0
-        });
+        self.per_account_connections
+            .remove_if_mut(account, |_, open| {
+                *open = open.saturating_sub(1);
+                *open == 0
+            });
     }
 
     /// Whether the connection was counted, which it is only while the limit is
@@ -287,7 +304,12 @@ impl ConnectionLimiter {
 
             if self
                 .total_connections
-                .compare_exchange(current_total, current_total + 1, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(
+                    current_total,
+                    current_total + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
                 .is_ok()
             {
                 break;
@@ -504,7 +526,10 @@ mod tests {
     }
 
     fn account(name: &str, max: u32) -> Option<AccountLimit> {
-        Some(AccountLimit { account: name.to_owned(), max })
+        Some(AccountLimit {
+            account: name.to_owned(),
+            max,
+        })
     }
 
     #[test]
@@ -517,8 +542,14 @@ mod tests {
             limiter.acquire(test_ip(3), account("a", 2)).err(),
             Some(Rejection::Account(2))
         );
-        assert!(limiter.acquire(test_ip(3), account("b", 2)).is_ok(), "accounts are counted apart");
-        assert!(limiter.acquire(test_ip(3), None).is_ok(), "no account means no account limit");
+        assert!(
+            limiter.acquire(test_ip(3), account("b", 2)).is_ok(),
+            "accounts are counted apart"
+        );
+        assert!(
+            limiter.acquire(test_ip(3), None).is_ok(),
+            "no account means no account limit"
+        );
 
         drop(first);
         assert!(limiter.acquire(test_ip(3), account("a", 2)).is_ok());
@@ -529,7 +560,10 @@ mod tests {
         let limiter = ConnectionLimiter::new(limiter_config(true, 10, Some(1)), None);
         let _held = limiter.acquire(test_ip(1), None).unwrap();
 
-        assert_eq!(limiter.acquire(test_ip(1), account("a", 1)).err(), Some(Rejection::Server));
+        assert_eq!(
+            limiter.acquire(test_ip(1), account("a", 1)).err(),
+            Some(Rejection::Server)
+        );
         assert!(limiter.acquire(test_ip(2), account("a", 1)).is_ok());
     }
 
@@ -744,10 +778,7 @@ mod tests {
 
     #[test]
     fn auth_disabled_always_validates() {
-        let auth = AuthMiddleware::new(
-            &auth_config(false, vec!["secret-token"]),
-            None,
-        );
+        let auth = AuthMiddleware::new(&auth_config(false, vec!["secret-token"]), None);
 
         assert!(auth.validate(None));
         assert!(auth.validate(Some("wrong")));
@@ -767,10 +798,7 @@ mod tests {
 
     #[test]
     fn auth_invalid_token_rejected() {
-        let auth = AuthMiddleware::new(
-            &auth_config(true, vec!["secret-token"]),
-            None,
-        );
+        let auth = AuthMiddleware::new(&auth_config(true, vec!["secret-token"]), None);
 
         assert!(!auth.validate(Some("wrong-token")));
         assert!(!auth.validate(Some("SECRET-TOKEN"))); // case-sensitive
@@ -788,20 +816,14 @@ mod tests {
 
     #[test]
     fn auth_none_token_rejected() {
-        let auth = AuthMiddleware::new(
-            &auth_config(true, vec!["secret-token"]),
-            None,
-        );
+        let auth = AuthMiddleware::new(&auth_config(true, vec!["secret-token"]), None);
 
         assert!(!auth.validate(None));
     }
 
     #[test]
     fn auth_bearer_prefix_stripped() {
-        let auth = AuthMiddleware::new(
-            &auth_config(true, vec!["secret-token"]),
-            None,
-        );
+        let auth = AuthMiddleware::new(&auth_config(true, vec!["secret-token"]), None);
 
         assert!(auth.validate(Some("Bearer secret-token")));
         // Without prefix also works
@@ -812,14 +834,8 @@ mod tests {
 
     #[test]
     fn auth_is_enabled_returns_correct_value() {
-        let enabled = AuthMiddleware::new(
-            &auth_config(true, vec!["t"]),
-            None,
-        );
-        let disabled = AuthMiddleware::new(
-            &auth_config(false, vec![]),
-            None,
-        );
+        let enabled = AuthMiddleware::new(&auth_config(true, vec!["t"]), None);
+        let disabled = AuthMiddleware::new(&auth_config(false, vec![]), None);
 
         assert!(enabled.is_enabled());
         assert!(!disabled.is_enabled());
@@ -847,7 +863,10 @@ mod tests {
 
     #[test]
     fn trusted_proxy_entries_are_validated() {
-        assert!(TrustedProxies::parse(&["10.0.0.0/8".into(), "::1".into(), "2001:db8::/32".into()]).is_ok());
+        assert!(
+            TrustedProxies::parse(&["10.0.0.0/8".into(), "::1".into(), "2001:db8::/32".into()])
+                .is_ok()
+        );
         for bad in ["nope", "10.0.0.0/33", "10.0.0.0/x", "2001:db8::/129"] {
             assert!(TrustedProxies::parse(&[bad.to_string()]).is_err(), "{bad}");
         }
@@ -856,10 +875,16 @@ mod tests {
     #[test]
     fn without_a_trusted_proxy_the_peer_is_the_client() {
         let h = headers(&[("x-forwarded-for", "203.0.113.9")]);
-        assert_eq!(TrustedProxies::default().client_ip(ip("198.51.100.7"), &h), ip("198.51.100.7"));
+        assert_eq!(
+            TrustedProxies::default().client_ip(ip("198.51.100.7"), &h),
+            ip("198.51.100.7")
+        );
         // A peer that is not a proxy cannot vouch for a header, so it cannot
         // choose its own address.
-        assert_eq!(proxies(&["10.0.0.0/8"]).client_ip(ip("198.51.100.7"), &h), ip("198.51.100.7"));
+        assert_eq!(
+            proxies(&["10.0.0.0/8"]).client_ip(ip("198.51.100.7"), &h),
+            ip("198.51.100.7")
+        );
     }
 
     #[test]
@@ -877,7 +902,10 @@ mod tests {
         let h = headers(&[("x-forwarded-for", "192.0.2.66, 203.0.113.9, 10.0.0.2")]);
         assert_eq!(p.client_ip(ip("10.0.0.1"), &h), ip("203.0.113.9"));
         // Split over two header lines it reads the same.
-        let h = headers(&[("x-forwarded-for", "192.0.2.66"), ("x-forwarded-for", "203.0.113.9")]);
+        let h = headers(&[
+            ("x-forwarded-for", "192.0.2.66"),
+            ("x-forwarded-for", "203.0.113.9"),
+        ]);
         assert_eq!(p.client_ip(ip("10.0.0.1"), &h), ip("203.0.113.9"));
     }
 
@@ -888,7 +916,10 @@ mod tests {
         assert_eq!(p.client_ip(ip("10.0.0.1"), &all_proxies), ip("10.1.1.1"));
         let real = headers(&[("x-real-ip", "203.0.113.9")]);
         assert_eq!(p.client_ip(ip("10.0.0.1"), &real), ip("203.0.113.9"));
-        assert_eq!(p.client_ip(ip("10.0.0.1"), &HeaderMap::new()), ip("10.0.0.1"));
+        assert_eq!(
+            p.client_ip(ip("10.0.0.1"), &HeaderMap::new()),
+            ip("10.0.0.1")
+        );
         let junk = headers(&[("x-forwarded-for", "203.0.113.9, unknown")]);
         assert_eq!(p.client_ip(ip("10.0.0.1"), &junk), ip("10.0.0.1"));
     }
@@ -959,15 +990,21 @@ mod tests {
     /// `ConnectInfo`, so the replaced address is what they see.
     #[tokio::test]
     async fn the_middleware_rewrites_the_address_downstream_handlers_see() {
-        use axum::{routing::get, Router};
+        use axum::{Router, routing::get};
         use tower::ServiceExt;
 
-        let app = Router::new()
-            .route("/", get(|ConnectInfo(addr): ConnectInfo<SocketAddr>| async move { addr.ip().to_string() }))
-            .layer(axum::middleware::from_fn_with_state(
-                Arc::new(proxies(&["10.0.0.0/8"])),
-                resolve_client_ip,
-            ));
+        let app =
+            Router::new()
+                .route(
+                    "/",
+                    get(|ConnectInfo(addr): ConnectInfo<SocketAddr>| async move {
+                        addr.ip().to_string()
+                    }),
+                )
+                .layer(axum::middleware::from_fn_with_state(
+                    Arc::new(proxies(&["10.0.0.0/8"])),
+                    resolve_client_ip,
+                ));
 
         let ask = |peer: &str, forwarded: &str| {
             let mut req = axum::http::Request::builder()
@@ -981,12 +1018,32 @@ mod tests {
         };
         let body = |resp: Response| async move {
             String::from_utf8(
-                axum::body::to_bytes(resp.into_body(), 1024).await.unwrap().to_vec(),
+                axum::body::to_bytes(resp.into_body(), 1024)
+                    .await
+                    .unwrap()
+                    .to_vec(),
             )
             .unwrap()
         };
 
-        assert_eq!(body(app.clone().oneshot(ask("10.0.0.1", "203.0.113.9")).await.unwrap()).await, "203.0.113.9");
-        assert_eq!(body(app.oneshot(ask("198.51.100.7", "203.0.113.9")).await.unwrap()).await, "198.51.100.7");
+        assert_eq!(
+            body(
+                app.clone()
+                    .oneshot(ask("10.0.0.1", "203.0.113.9"))
+                    .await
+                    .unwrap()
+            )
+            .await,
+            "203.0.113.9"
+        );
+        assert_eq!(
+            body(
+                app.oneshot(ask("198.51.100.7", "203.0.113.9"))
+                    .await
+                    .unwrap()
+            )
+            .await,
+            "198.51.100.7"
+        );
     }
 }

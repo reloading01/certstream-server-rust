@@ -1,33 +1,33 @@
 use axum::{
     extract::{ConnectInfo, Query, Request, State},
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
-use futures_util::{SinkExt, StreamExt};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{ready, Context, Poll};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::broadcast;
 use tokio::time::{interval, timeout};
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{
+    Error as WsError, Message, Utf8Bytes,
     handshake::derive_accept_key,
     protocol::{
-        frame::{
-            coding::{CloseCode, Data, OpCode},
-            Frame,
-        },
         CloseFrame, Role, WebSocketConfig,
+        frame::{
+            Frame,
+            coding::{CloseCode, Data, OpCode},
+        },
     },
-    Error as WsError, Message, Utf8Bytes,
 };
-use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, info};
@@ -46,9 +46,8 @@ static HEARTBEAT_JSON: &str = r#"{"message_type":"heartbeat"}"#;
 /// be missing when they cannot be counted. Same fields as the SSE `gap` event.
 fn gap_message(dropped: Option<u64>, disconnecting: bool) -> Message {
     let dropped = dropped.map_or("null".to_string(), |n| n.to_string());
-    let gap = format!(
-        r#"{{"message_type":"gap","dropped":{dropped},"disconnecting":{disconnecting}}}"#
-    );
+    let gap =
+        format!(r#"{{"message_type":"gap","dropped":{dropped},"disconnecting":{disconnecting}}}"#);
     Message::Text(gap.into())
 }
 
@@ -95,7 +94,12 @@ pub enum Subscription {
 }
 
 impl Subscription {
-    pub fn into_receiver(self) -> (broadcast::Receiver<Arc<PreSerializedMessage>>, Option<crate::filter::Subscription>) {
+    pub fn into_receiver(
+        self,
+    ) -> (
+        broadcast::Receiver<Arc<PreSerializedMessage>>,
+        Option<crate::filter::Subscription>,
+    ) {
         match self {
             Self::Firehose(rx) => (rx, None),
             Self::Filtered(mut sub) => {
@@ -129,7 +133,10 @@ impl AppState {
         ip: IpAddr,
     ) -> Result<Subscription, crate::filter::FilterError> {
         match Filter::parse(params.domain.as_deref(), params.issuer.as_deref())? {
-            Some(filter) => self.filters.subscribe(filter, ip).map(Subscription::Filtered),
+            Some(filter) => self
+                .filters
+                .subscribe(filter, ip)
+                .map(Subscription::Filtered),
             None => Ok(Subscription::Firehose(self.tx.subscribe())),
         }
     }
@@ -176,9 +183,12 @@ impl ConnectionCounter {
     #[inline]
     fn update_metrics(&self) {
         metrics::gauge!("certstream_ws_connections_total").set(self.total() as f64);
-        metrics::gauge!("certstream_ws_connections_full").set(self.full.load(Ordering::Relaxed) as f64);
-        metrics::gauge!("certstream_ws_connections_lite").set(self.lite.load(Ordering::Relaxed) as f64);
-        metrics::gauge!("certstream_ws_connections_domains").set(self.domains.load(Ordering::Relaxed) as f64);
+        metrics::gauge!("certstream_ws_connections_full")
+            .set(self.full.load(Ordering::Relaxed) as f64);
+        metrics::gauge!("certstream_ws_connections_lite")
+            .set(self.lite.load(Ordering::Relaxed) as f64);
+        metrics::gauge!("certstream_ws_connections_domains")
+            .set(self.domains.load(Ordering::Relaxed) as f64);
         metrics::gauge!("certstream_ws_connections_v2").set(self.v2.load(Ordering::Relaxed) as f64);
     }
 
@@ -265,24 +275,48 @@ fn handshake_key(req: &Request) -> Result<&HeaderValue, (StatusCode, &'static st
     }
 
     if req.method() != Method::GET {
-        return Err((StatusCode::METHOD_NOT_ALLOWED, "WebSocket upgrade requires GET"));
+        return Err((
+            StatusCode::METHOD_NOT_ALLOWED,
+            "WebSocket upgrade requires GET",
+        ));
     }
     let headers = req.headers();
     if !has_token(headers, header::CONNECTION, "upgrade") {
-        return Err((StatusCode::BAD_REQUEST, "Connection header did not include 'upgrade'"));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Connection header did not include 'upgrade'",
+        ));
     }
     if !has_token(headers, header::UPGRADE, "websocket") {
-        return Err((StatusCode::BAD_REQUEST, "`Upgrade` header did not include 'websocket'"));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "`Upgrade` header did not include 'websocket'",
+        ));
     }
-    if headers.get(header::SEC_WEBSOCKET_VERSION).map(HeaderValue::as_bytes) != Some(b"13") {
-        return Err((StatusCode::BAD_REQUEST, "`Sec-WebSocket-Version` header did not include '13'"));
+    if headers
+        .get(header::SEC_WEBSOCKET_VERSION)
+        .map(HeaderValue::as_bytes)
+        != Some(b"13")
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "`Sec-WebSocket-Version` header did not include '13'",
+        ));
     }
-    if req.extensions().get::<hyper::upgrade::OnUpgrade>().is_none() {
-        return Err((StatusCode::UPGRADE_REQUIRED, "connection cannot be upgraded"));
+    if req
+        .extensions()
+        .get::<hyper::upgrade::OnUpgrade>()
+        .is_none()
+    {
+        return Err((
+            StatusCode::UPGRADE_REQUIRED,
+            "connection cannot be upgraded",
+        ));
     }
-    headers
-        .get(header::SEC_WEBSOCKET_KEY)
-        .ok_or((StatusCode::BAD_REQUEST, "`Sec-WebSocket-Key` header missing"))
+    headers.get(header::SEC_WEBSOCKET_KEY).ok_or((
+        StatusCode::BAD_REQUEST,
+        "`Sec-WebSocket-Key` header missing",
+    ))
 }
 
 fn upgrade(
@@ -308,7 +342,10 @@ fn upgrade_with_resume(
         Err(rejection) => return rejection.into_response(),
     };
     let ip = addr.ip();
-    let guard = match state.limiter.acquire(ip, AccountLimit::from_headers(req.headers())) {
+    let guard = match state
+        .limiter
+        .acquire(ip, AccountLimit::from_headers(req.headers()))
+    {
         Ok(guard) => guard,
         Err(rejection) => return rejection.into_response(),
     };
@@ -316,12 +353,17 @@ fn upgrade_with_resume(
     // frames would desynchronise the shared deflate context.
     let resume = since.zip(state.resume.clone());
     // Without a buffer nothing can be replayed, and the client has to know.
-    let mut resumed = since.map(|_| Resumed { start_missing: true });
+    let mut resumed = since.map(|_| Resumed {
+        start_missing: true,
+    });
     // Before the upgrade, so a rejected filter is an HTTP error the client
     // can read rather than an immediately-closed WebSocket.
     let feed = match state.subscribe_filtered(params, ip) {
         Ok(Subscription::Filtered(_)) if resume.is_some() => {
-            return (StatusCode::BAD_REQUEST, "`since` cannot be combined with a filter")
+            return (
+                StatusCode::BAD_REQUEST,
+                "`since` cannot be combined with a filter",
+            )
                 .into_response();
         }
         // A filtered stream is a subset of the broadcast, so it cannot share
@@ -350,7 +392,11 @@ fn upgrade_with_resume(
                 resumed = Some(start);
                 replay
             });
-            Feed::Raw { rx, filtered, replay }
+            Feed::Raw {
+                rx,
+                filtered,
+                replay,
+            }
         }
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
@@ -384,7 +430,10 @@ fn upgrade_with_resume(
         .header(header::UPGRADE, "websocket")
         .header(header::SEC_WEBSOCKET_ACCEPT, accept);
     if compressed {
-        response = response.header(header::SEC_WEBSOCKET_EXTENSIONS, deflate::EXTENSION_RESPONSE);
+        response = response.header(
+            header::SEC_WEBSOCKET_EXTENSIONS,
+            deflate::EXTENSION_RESPONSE,
+        );
     }
     response
         .body(axum::body::Body::empty())
@@ -428,7 +477,10 @@ enum Feed {
         replay: Option<Replay>,
     },
     /// The shared compressed stream.
-    Deflate { seat: deflate::Seat, sync: DeflateSync },
+    Deflate {
+        seat: deflate::Seat,
+        sync: DeflateSync,
+    },
 }
 
 /// A connection opened with `since`. Only these are sent gap messages.
@@ -449,7 +501,9 @@ struct Replay {
 impl Replay {
     fn new(buffer: Arc<ResumeBuffer>, since: f64, client_ip: IpAddr) -> (Self, Resumed) {
         let batch = buffer.since(since);
-        let resumed = Resumed { start_missing: batch.start_missing };
+        let resumed = Resumed {
+            start_missing: batch.start_missing,
+        };
         let replay = Self {
             buffer,
             since,
@@ -477,7 +531,11 @@ impl Replay {
         }
         let payload = self.pending.next()?;
         self.replayed += 1;
-        Some(Step { send: Some(Message::Text(payload)), lost, closed: false })
+        Some(Step {
+            send: Some(Message::Text(payload)),
+            lost,
+            closed: false,
+        })
     }
 }
 
@@ -534,11 +592,18 @@ impl Feed {
         }
         // Before waiting: the next match of a filter can be hours away.
         let lost = match self {
-            Self::Raw { filtered: Some(sub), .. } => sub.upstream_gap.take(),
+            Self::Raw {
+                filtered: Some(sub),
+                ..
+            } => sub.upstream_gap.take(),
             Self::Raw { filtered: None, .. } => 0,
             Self::Deflate { seat, .. } => seat.upstream_gap.take(),
         };
-        let mut step = Step { send: None, lost, closed: false };
+        let mut step = Step {
+            send: None,
+            lost,
+            closed: false,
+        };
         if lost > 0 {
             return step;
         }
@@ -888,7 +953,10 @@ mod tests {
     async fn messages_skipped_while_resyncing_are_reported_as_lost() {
         let (tx, _rx) = broadcast::channel(1024);
         let hub = DeflateHub::new(tx.clone(), 64);
-        let mut feed = Feed::Deflate { seat: hub.subscribe(deflate::Format::Lite), sync: DeflateSync::Joining };
+        let mut feed = Feed::Deflate {
+            seat: hub.subscribe(deflate::Format::Lite),
+            sync: DeflateSync::Joining,
+        };
         let publish = |count: usize| {
             for _ in 0..count {
                 let text = Utf8Bytes::from_static("a lite payload");

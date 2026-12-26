@@ -15,11 +15,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::config::{CtLogConfig, TreeSizeSource};
-use crate::ct::{parse_leaf_input_with_options, read_body, CtLog, FetchError, LogType};
 use crate::ct::static_ct::{decompress_tile, parse_checkpoint, parse_tile_leaves, tile_url};
-use crate::models::{
-    CertificateData, CertificateMessage, Source, Verification, VerificationState,
-};
+use crate::ct::{CtLog, FetchError, LogType, parse_leaf_input_with_options, read_body};
+use crate::models::{CertificateData, CertificateMessage, Source, Verification, VerificationState};
 
 /// Entries per static-CT data tile, fixed by the spec.
 const TILE_WIDTH: u64 = 256;
@@ -102,10 +100,7 @@ pub async fn run(
     cancel: &CancellationToken,
 ) -> Result<BackfillReport, String> {
     if req.end < req.start {
-        return Err(format!(
-            "end ({}) is before start ({})",
-            req.end, req.start
-        ));
+        return Err(format!("end ({}) is before start ({})", req.end, req.start));
     }
 
     let base_url = log.normalized_url();

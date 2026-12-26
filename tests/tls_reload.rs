@@ -4,8 +4,8 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use axum::routing::get;
 use axum::Router;
+use axum::routing::get;
 use axum_server::tls_rustls::RustlsConfig;
 use certstream_server_rust::tls::reload_when_files_change;
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
@@ -92,7 +92,10 @@ async fn a_replaced_certificate_is_served_without_a_restart() {
         cancel.clone(),
     ));
 
-    assert!(handshake_ok(addr, &before.ca_pem).await, "the first certificate must work");
+    assert!(
+        handshake_ok(addr, &before.ca_pem).await,
+        "the first certificate must work"
+    );
     assert!(!handshake_ok(addr, &after.ca_pem).await);
 
     tokio::time::sleep(Duration::from_millis(100)).await;
