@@ -1,5 +1,17 @@
 # Release Notes
 
+## v1.8.1: NATS login with user and password
+
+**Release date:** December 26, 2026
+
+The NATS output can now connect to a broker that asks for a user and password. Nothing else changes, and existing config files work as they are.
+
+- Set `nats.username` and `nats.password`, or `CERTSTREAM_NATS_USERNAME` and `CERTSTREAM_NATS_PASSWORD`. The server does not start with only one of them.
+- Credentials written into `nats.url` are still ignored. Tokens, NKeys and `.creds` files are not supported.
+- With a `nats://` URL the password is sent unencrypted unless the broker requires TLS. Use `tls://` outside a private network.
+
+Coming from v1.7.7 or earlier? Read the v1.8.0 upgrade notes first: invalid settings now stop startup, and the Docker image no longer runs as root.
+
 ## v1.8.0: Bug fixes, lower CPU usage and better monitoring
 
 **Release date:** December 26, 2026
