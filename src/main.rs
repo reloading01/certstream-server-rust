@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tower_http::cors::{Any as CorsAny, CorsLayer};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -512,6 +513,7 @@ async fn main() {
     let connection_limiter =
         ConnectionLimiter::new(config.connection_limit.clone(), hot_reload_manager.clone());
 
+    let websockets = TaskTracker::new();
     let app = build_router(
         &protocols,
         &config,
@@ -528,6 +530,7 @@ async fn main() {
             started_at,
             shutdown_token: shutdown_token.clone(),
             resume_buffer: resume_buffer.clone(),
+            websockets: websockets.clone(),
         },
     );
 
@@ -535,7 +538,7 @@ async fn main() {
     info!(address = %addr, "starting server");
 
     let tls = if has_tls { tls_cert.zip(tls_key) } else { None };
-    let served = run_server(addr, app, tls, shutdown_token.clone()).await;
+    let served = run_server(addr, app, tls, websockets, shutdown_token.clone()).await;
     if let Err(e) = &served {
         error!(error = %e, "server failed");
         eprintln!("Server failed: {e}");
@@ -1407,6 +1410,7 @@ struct RouterDeps {
     started_at: std::time::Instant,
     shutdown_token: CancellationToken,
     resume_buffer: Option<Arc<resume::ResumeBuffer>>,
+    websockets: TaskTracker,
 }
 
 fn build_router(protocols: &config::ProtocolConfig, config: &Config, deps: RouterDeps) -> Router {
@@ -1423,14 +1427,17 @@ fn build_router(protocols: &config::ProtocolConfig, config: &Config, deps: Route
         started_at,
         shutdown_token,
         resume_buffer,
+        websockets,
     } = deps;
+    let mut connections = ConnectionCounter::new();
+    connections.tasks = websockets;
     let streams = Arc::new(config.streams.clone());
     let state = Arc::new(AppState {
         resume: resume_buffer.clone(),
         filters: filter_hub,
         deflate: deflate::DeflateHub::new(tx.clone(), config.buffer_size),
         tx: tx.clone(),
-        connections: ConnectionCounter::new(),
+        connections,
         limiter: connection_limiter.clone(),
         streams: streams.clone(),
         stats: server_stats.clone(),
@@ -1610,6 +1617,7 @@ async fn run_server(
     addr: SocketAddr,
     app: Router,
     tls_files: Option<(String, String)>,
+    websockets: TaskTracker,
     shutdown_token: CancellationToken,
 ) -> std::io::Result<()> {
     let tls = match tls_files {
@@ -1633,7 +1641,8 @@ async fn run_server(
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| std::io::Error::other(format!("cannot listen on {addr}: {e}")))?;
-    listener::serve(listener, app, tls, listener::Limits::for_this_process(), shutdown_token).await
+    let limits = listener::Limits::for_this_process();
+    listener::serve(listener, app, tls, limits, websockets, shutdown_token).await
 }
 
 async fn handler_404() -> impl IntoResponse {
@@ -1737,6 +1746,7 @@ mod tests {
             started_at: std::time::Instant::now(),
             shutdown_token: CancellationToken::new(),
             resume_buffer: None,
+            websockets: TaskTracker::new(),
         };
         (
             build_router(&config.protocols.clone(), &config, deps),

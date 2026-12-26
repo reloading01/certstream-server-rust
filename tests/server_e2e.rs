@@ -129,7 +129,7 @@ async fn server_serves_health_and_metrics() {
 /// A dry-run server configured by `dir/config.yaml` and `env`, on a port of
 /// its own.
 struct Server {
-    _child: ServerHandle,
+    child: ServerHandle,
     client: reqwest::Client,
     base: String,
 }
@@ -156,7 +156,7 @@ impl Server {
         assert!(wait_until_healthy(&client, port, Duration::from_secs(15)).await);
         let base = format!("http://127.0.0.1:{port}");
         Self {
-            _child: child,
+            child,
             client,
             base,
         }
@@ -242,5 +242,45 @@ async fn a_separate_watch_file_applies_from_the_start() {
     let server = Server::start(&dir, &[]).await;
     assert_eq!(server.stats(None).await, 401);
     assert_eq!(server.stats(Some("watched")).await, 200);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The process may only exit once every client has its Close frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg(unix)]
+async fn a_stopping_server_sends_every_websocket_client_a_close() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = empty_dir("ws-close");
+    let mut server = Server::start(&dir, &[]).await;
+    let addr = server.base.strip_prefix("http://").unwrap().to_string();
+    let request = format!(
+        "GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    let mut clients = Vec::new();
+    for _ in 0..200 {
+        let mut client = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut first = [0; 12];
+        client.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"HTTP/1.1 101");
+        clients.push(client);
+    }
+
+    let pid = server.child.0.id().to_string();
+    let killed = Command::new("kill").args(["-TERM", &pid]).status();
+    assert!(killed.unwrap().success());
+
+    let going_away = 1001u16.to_be_bytes();
+    let mut closed = 0;
+    for client in &mut clients {
+        let mut received = Vec::new();
+        let read = client.read_to_end(&mut received);
+        let _ = tokio::time::timeout(Duration::from_secs(5), read).await;
+        closed += received.windows(4).filter(|w| w[0] == 0x88 && w[2..] == going_away).count();
+    }
+    assert_eq!(closed, clients.len());
+    assert_eq!(server.child.0.wait().unwrap().code(), Some(0));
     let _ = std::fs::remove_dir_all(&dir);
 }

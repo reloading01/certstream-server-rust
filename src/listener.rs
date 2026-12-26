@@ -19,6 +19,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tracing::info;
 
 pub struct Limits {
@@ -56,19 +57,26 @@ fn connections_within(open_files: usize) -> usize {
 /// `None` where the system does not tell, or sets no limit.
 fn open_file_limit() -> Option<usize> {
     let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
-    let line = limits.lines().find_map(|line| line.strip_prefix("Max open files"))?;
+    let line = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max open files"))?;
     line.split_whitespace().next()?.parse().ok()
 }
 
-/// Runs until `shutdown`, then for at most `limits.drain`.
+/// Runs until `shutdown`, then for at most `limits.drain`. `upgraded` are the
+/// tasks of connections that left HTTP.
 pub async fn serve(
     listener: TcpListener,
     app: Router,
     tls: Option<RustlsConfig>,
     limits: Limits,
+    upgraded: TaskTracker,
     shutdown: CancellationToken,
 ) -> io::Result<()> {
-    info!(max_connections = limits.connections, "accepting connections");
+    info!(
+        max_connections = limits.connections,
+        "accepting connections"
+    );
     let handle = axum_server::Handle::new();
     let mut server = axum_server::from_tcp(listener.into_std()?)?
         .handle(handle.clone())
@@ -79,15 +87,25 @@ pub async fn serve(
             slots: Arc::new(Semaphore::new(limits.connections)),
         });
     let http = server.http_builder();
-    http.http1().timer(TokioTimer::new()).header_read_timeout(limits.next_request);
-    http.http2().timer(TokioTimer::new()).keep_alive_interval(limits.next_request);
+    http.http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(limits.next_request);
+    http.http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(limits.next_request);
 
-    tokio::spawn(async move {
+    let drained = tokio::spawn(async move {
         shutdown.cancelled().await;
         info!("shutting down the listener");
         handle.graceful_shutdown(Some(limits.drain));
+        upgraded.close();
+        let _ = tokio::time::timeout(limits.drain, upgraded.wait()).await;
     });
-    server.serve(app.into_make_service_with_connect_info::<SocketAddr>()).await
+    server
+        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+        .await?;
+    let _ = drained.await;
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -105,7 +123,12 @@ impl<S: Send + 'static> Accept<TcpStream, S> for Acceptor {
 
     fn accept(&self, tcp: TcpStream, service: S) -> Self::Future {
         let slot = Arc::clone(&self.slots).try_acquire_owned();
-        let Self { tls, first_response, write_stall, .. } = self.clone();
+        let Self {
+            tls,
+            first_response,
+            write_stall,
+            ..
+        } = self.clone();
         Box::pin(async move {
             let slot = slot.map_err(|_| {
                 metrics::counter!("certstream_sockets_rejected").increment(1);
@@ -152,7 +175,9 @@ impl ClientStream {
             return write;
         }
         let limit = self.write_stall;
-        let stalled = self.stalled.get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        let stalled = self
+            .stalled
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
         ready!(stalled.as_mut().poll(cx));
         Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
     }
@@ -244,7 +269,13 @@ mod tests {
     const SHORT: Duration = Duration::from_millis(200);
 
     fn limits() -> Limits {
-        Limits { first_response: LONG, next_request: LONG, write_stall: LONG, drain: LONG, connections: 100 }
+        Limits {
+            first_response: LONG,
+            next_request: LONG,
+            write_stall: LONG,
+            drain: LONG,
+            connections: 100,
+        }
     }
 
     struct Running {
@@ -252,26 +283,46 @@ mod tests {
         shutdown: CancellationToken,
         served: tokio::task::JoinHandle<io::Result<()>>,
         endless_open: Arc<AtomicBool>,
+        upgraded: TaskTracker,
     }
 
     impl Running {
         async fn start(tls: Option<RustlsConfig>, limits: Limits) -> Self {
             let endless_open = Arc::new(AtomicBool::new(false));
             let endless = get(endless).with_state(Arc::clone(&endless_open));
-            let app = Router::new().route("/endless", endless).route("/", get(|| async { "ok" })).route(
-                "/ticks",
-                get(|| async {
-                    let ticks = tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(
-                        Duration::from_millis(20),
-                    ));
-                    Body::from_stream(ticks.map(|_| Ok::<_, io::Error>(Bytes::from_static(b"tick"))))
-                }),
-            );
+            let app = Router::new()
+                .route("/endless", endless)
+                .route("/", get(|| async { "ok" }))
+                .route(
+                    "/ticks",
+                    get(|| async {
+                        let ticks = tokio_stream::wrappers::IntervalStream::new(
+                            tokio::time::interval(Duration::from_millis(20)),
+                        );
+                        Body::from_stream(
+                            ticks.map(|_| Ok::<_, io::Error>(Bytes::from_static(b"tick"))),
+                        )
+                    }),
+                );
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let shutdown = CancellationToken::new();
-            let served = tokio::spawn(serve(listener, app, tls, limits, shutdown.clone()));
-            Self { addr, shutdown, served, endless_open }
+            let upgraded = TaskTracker::new();
+            let served = serve(
+                listener,
+                app,
+                tls,
+                limits,
+                upgraded.clone(),
+                shutdown.clone(),
+            );
+            Self {
+                addr,
+                shutdown,
+                served: tokio::spawn(served),
+                endless_open,
+                upgraded,
+            }
         }
 
         async fn send(&self, bytes: &[u8]) -> TcpStream {
@@ -283,19 +334,31 @@ mod tests {
 
     async fn response(client: &mut TcpStream) -> String {
         let mut buf = [0; 1024];
-        let n = timeout(Duration::from_secs(5), client.read(&mut buf)).await.unwrap().unwrap();
+        let n = timeout(Duration::from_secs(5), client.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
         String::from_utf8_lossy(&buf[..n]).into_owned()
     }
 
     /// Whether the server closes the connection within a few seconds.
     async fn is_closed(client: &mut TcpStream) -> bool {
         let mut rest = Vec::new();
-        timeout(Duration::from_secs(3), client.read_to_end(&mut rest)).await.is_ok()
+        timeout(Duration::from_secs(3), client.read_to_end(&mut rest))
+            .await
+            .is_ok()
     }
 
     #[tokio::test]
     async fn a_connection_without_a_whole_request_is_closed() {
-        let server = Running::start(None, Limits { first_response: SHORT, ..limits() }).await;
+        let server = Running::start(
+            None,
+            Limits {
+                first_response: SHORT,
+                ..limits()
+            },
+        )
+        .await;
         for start in ["", "GET / HTTP/1.1\r\nHo", "PRI * HTT"] {
             let mut client = server.send(start.as_bytes()).await;
             assert!(is_closed(&mut client).await, "{start:?} stayed open");
@@ -304,7 +367,14 @@ mod tests {
 
     #[tokio::test]
     async fn an_idle_kept_alive_connection_is_closed() {
-        let server = Running::start(None, Limits { next_request: SHORT, ..limits() }).await;
+        let server = Running::start(
+            None,
+            Limits {
+                next_request: SHORT,
+                ..limits()
+            },
+        )
+        .await;
         let mut client = server.send(REQUEST).await;
         assert!(response(&mut client).await.starts_with("HTTP/1.1 200"));
         assert!(is_closed(&mut client).await);
@@ -318,7 +388,10 @@ mod tests {
         let tls = RustlsConfig::from_pem(cert.pem().into(), signing_key.serialize_pem().into())
             .await
             .unwrap();
-        let short = Limits { first_response: SHORT, ..limits() };
+        let short = Limits {
+            first_response: SHORT,
+            ..limits()
+        };
         let server = Running::start(Some(tls), short).await;
 
         let mut roots = rustls::RootCertStore::empty();
@@ -349,38 +422,69 @@ mod tests {
 
     #[tokio::test]
     async fn a_response_in_progress_outlives_the_request_limits() {
-        let short = Limits { first_response: SHORT, next_request: SHORT, ..limits() };
+        let short = Limits {
+            first_response: SHORT,
+            next_request: SHORT,
+            ..limits()
+        };
         let server = Running::start(None, short).await;
-        let mut client = server.send(b"GET /ticks HTTP/1.1\r\nHost: test\r\n\r\n").await;
+        let mut client = server
+            .send(b"GET /ticks HTTP/1.1\r\nHost: test\r\n\r\n")
+            .await;
         let start = Instant::now();
         while start.elapsed() < 5 * SHORT {
-            assert!(!response(&mut client).await.is_empty(), "closed after {:?}", start.elapsed());
+            assert!(
+                !response(&mut client).await.is_empty(),
+                "closed after {:?}",
+                start.elapsed()
+            );
         }
     }
 
     #[tokio::test]
     async fn a_client_that_stops_reading_is_cut_but_a_slow_one_is_not() {
-        let server = Running::start(None, Limits { write_stall: SHORT, ..limits() }).await;
-        let mut client = server.send(b"GET /endless HTTP/1.1\r\nHost: test\r\n\r\n").await;
+        let server = Running::start(
+            None,
+            Limits {
+                write_stall: SHORT,
+                ..limits()
+            },
+        )
+        .await;
+        let mut client = server
+            .send(b"GET /endless HTTP/1.1\r\nHost: test\r\n\r\n")
+            .await;
         let mut buf = vec![0; 256 * 1024];
         let start = Instant::now();
         while start.elapsed() < 5 * SHORT {
             assert_ne!(client.read(&mut buf).await.unwrap(), 0);
             tokio::time::sleep(SHORT / 10).await;
         }
-        assert!(server.endless_open.load(Ordering::SeqCst), "cut while it was reading");
+        assert!(
+            server.endless_open.load(Ordering::SeqCst),
+            "cut while it was reading"
+        );
 
         let cut = async {
             while server.endless_open.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        timeout(Duration::from_secs(5), cut).await.expect("still connected without reading");
+        timeout(Duration::from_secs(5), cut)
+            .await
+            .expect("still connected without reading");
     }
 
     #[tokio::test]
     async fn connections_over_the_limit_are_refused_until_one_closes() {
-        let server = Running::start(None, Limits { connections: 2, ..limits() }).await;
+        let server = Running::start(
+            None,
+            Limits {
+                connections: 2,
+                ..limits()
+            },
+        )
+        .await;
         let first = server.send(b"").await;
         let mut second = server.send(REQUEST).await;
         assert!(response(&mut second).await.starts_with("HTTP/1.1 200"));
@@ -400,12 +504,52 @@ mod tests {
                 }
             }
         };
-        timeout(Duration::from_secs(5), served).await.expect("the slot never came back");
+        timeout(Duration::from_secs(5), served)
+            .await
+            .expect("the slot never came back");
+    }
+
+    /// The process exits when `serve` returns, so what an upgraded connection
+    /// still has to send needs `serve` to wait, though not without end.
+    #[tokio::test]
+    async fn shutdown_waits_for_upgraded_connections_up_to_the_drain_time() {
+        let server = Running::start(None, limits()).await;
+        let farewell = Arc::new(AtomicBool::new(false));
+        let (stop, sent) = (server.shutdown.clone(), Arc::clone(&farewell));
+        server.upgraded.spawn(async move {
+            stop.cancelled().await;
+            tokio::time::sleep(SHORT).await;
+            sent.store(true, Ordering::SeqCst);
+        });
+        server.shutdown.cancel();
+        let ended = timeout(Duration::from_secs(5), server.served).await;
+        ended.expect("still serving").unwrap().unwrap();
+        assert!(farewell.load(Ordering::SeqCst));
+
+        let server = Running::start(
+            None,
+            Limits {
+                drain: SHORT,
+                ..limits()
+            },
+        )
+        .await;
+        server.upgraded.spawn(std::future::pending::<()>());
+        server.shutdown.cancel();
+        let ended = timeout(Duration::from_secs(5), server.served).await;
+        ended.expect("still serving").unwrap().unwrap();
     }
 
     #[tokio::test]
     async fn an_unfinished_request_does_not_hold_up_shutdown() {
-        let server = Running::start(None, Limits { drain: SHORT, ..limits() }).await;
+        let server = Running::start(
+            None,
+            Limits {
+                drain: SHORT,
+                ..limits()
+            },
+        )
+        .await;
         let mut served = server.send(REQUEST).await;
         response(&mut served).await;
         let _partial = server.send(b"GET / HTTP/1.1\r\nHo").await;

@@ -29,6 +29,7 @@ use tokio_tungstenite::tungstenite::{
 };
 use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tracing::{debug, info};
 
 use crate::config::StreamConfig;
@@ -134,6 +135,9 @@ pub struct ConnectionCounter {
     full: AtomicU64,
     lite: AtomicU64,
     domains: AtomicU64,
+    /// Every WebSocket task, so shutdown can wait for the last frames. They
+    /// outlive the HTTP connection they were upgraded from.
+    pub tasks: TaskTracker,
 }
 
 impl ConnectionCounter {
@@ -324,7 +328,7 @@ fn upgrade_with_resume(
     // `guard` rides into the task rather than being released at the end of
     // `handle_socket`: when the handshake never completes the task returns
     // early, and that path has to give the slot back too.
-    tokio::spawn(async move {
+    state.connections.tasks.clone().spawn(async move {
         let Ok(upgraded) = on_upgrade.await else {
             return;
         };
