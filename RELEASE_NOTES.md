@@ -6,6 +6,8 @@
 
 **What changed:** several parts of the server could stop working while the logs, metrics and `/health/deep` still looked fine. One certificate with a non-ASCII name silenced every `?domain=` subscriber until restart. A config file the server could not read was replaced by defaults without auth. A log that stopped answering kept reporting lag 0 and healthy. These are fixed, and two new metrics show when each log was last read and how many certificates it delivered.
 
+**CPU:** about 30% less per certificate. Reading 98,560 entries from a local test log in Docker took 28 to 29 µs of CPU per entry without clients, down from 39 to 41 in 1.7.7, and 87 to 88 µs with 14 clients, down from 126 to 127.
+
 **Affected:** every install. A server that untrusted clients can reach should upgrade for the WebSocket memory fix alone: one connection could make it hold 64 MiB.
 
 **Upgrade:** recommended. Read the upgrade steps first, the server now refuses to start on settings that 1.7.7 ignored, and the container no longer runs as root.
@@ -44,7 +46,6 @@ docker compose cp certstream-server-rust:/certstream_state.json state.json
 ```bash
 docker compose up --build --no-start && docker compose cp state.json certstream-server-rust:/var/lib/certstream/ && docker compose up -d
 ```
-
 
 **Clients**
 
