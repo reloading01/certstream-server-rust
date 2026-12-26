@@ -502,10 +502,8 @@ fn parse_extensions<'cert>(
                     ext.certificate_policies = Some(policy_strs.concat());
                 }
             }
-            ParsedExtension::Unparsed => {
-                if extension.oid == OID_X509_EXT_CT_POISON {
-                    ext.ctl_poison_byte = true;
-                }
+            ParsedExtension::UnsupportedExtension { oid } if oid == &OID_X509_EXT_CT_POISON => {
+                ext.ctl_poison_byte = true;
             }
             _ => {}
         }
@@ -737,6 +735,52 @@ mod tests {
             .self_signed(&rcgen::KeyPair::generate().unwrap())
             .unwrap();
         cert.der().to_vec()
+    }
+
+    fn der(tag: u8, body: &[u8]) -> Vec<u8> {
+        let len = (body.len() as u32).to_be_bytes();
+        [&[tag, 0x84][..], &len, body].concat()
+    }
+
+    /// Certificate with exactly the given signature AlgorithmIdentifier,
+    /// subject attribute and extensions (OID and value), for encodings rcgen
+    /// does not write.
+    fn raw_cert(algorithm: &[u8], attribute: &[u8], extensions: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let date = der(0x17, b"260101000000Z");
+        let extensions: Vec<u8> = extensions
+            .iter()
+            .flat_map(|(oid, value)| der(0x30, &[der(0x06, oid), der(0x04, value)].concat()))
+            .collect();
+        let tbs = [
+            der(0xa0, &der(0x02, &[2])),
+            der(0x02, &[1]),
+            algorithm.to_vec(),
+            der(0x30, &[]),
+            der(0x30, &[date.clone(), date].concat()),
+            der(0x30, &der(0x31, &der(0x30, attribute))),
+            der(0x30, &[algorithm, &der(0x03, &[0, 0])].concat()),
+            der(0xa3, &der(0x30, &extensions)),
+        ];
+        let signature = der(0x03, &[0, 0]);
+        der(
+            0x30,
+            &[&der(0x30, &tbs.concat()), algorithm, &signature].concat(),
+        )
+    }
+
+    const ECDSA_SHA256: &[u8] = b"\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02";
+    const COMMON_NAME: &[u8] = b"\x06\x03\x55\x04\x03";
+
+    #[test]
+    fn a_precert_is_marked_from_its_poison_extension() {
+        let poison: (&[u8], &[u8]) = (b"\x2b\x06\x01\x04\x01\xd6\x79\x02\x04\x03", b"\x05\x00");
+        let name = [COMMON_NAME, &der(0x0c, b"a.test")].concat();
+
+        let precert = parse_certificate(&raw_cert(ECDSA_SHA256, &name, &[poison]), false).unwrap();
+        assert!(precert.extensions.ctl_poison_byte);
+
+        let issued = parse_certificate(&raw_cert(ECDSA_SHA256, &name, &[]), false).unwrap();
+        assert!(!issued.extensions.ctl_poison_byte);
     }
 
     #[test]
