@@ -245,13 +245,12 @@ async fn backfill_rfc6962(
                 Default::default(),
             ) {
                 Some(parsed) => {
-                    let chain = parsed.parse_chain();
                     let msg = CertificateMessage {
                         message_type: std::borrow::Cow::Borrowed("certificate_update"),
                         data: CertificateData {
                             update_type: parsed.update_type,
                             leaf_cert: Arc::new(parsed.leaf_cert),
-                            chain: Some(chain),
+                            chain: None,
                             cert_index,
                             cert_link: format!(
                                 "{base_url}/ct/v1/get-entries?start={cert_index}&end={cert_index}"
