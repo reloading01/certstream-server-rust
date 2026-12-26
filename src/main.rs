@@ -190,6 +190,7 @@ async fn main() {
         metrics::counter!("certstream_per_ip_limit_rejected").increment(0);
         metrics::counter!("certstream_log_health_checks_failed").increment(0);
         metrics::counter!("certstream_duplicates_filtered").increment(0);
+    metrics::counter!("certstream_malformed_san_total").increment(0);
         metrics::counter!("certstream_static_ct_checkpoint_errors").increment(0);
         metrics::counter!("certstream_ws_messages_lagged").increment(0);
         metrics::counter!("certstream_ws_disconnect_lag").increment(0);
@@ -228,6 +229,7 @@ async fn main() {
     metrics::counter!("certstream_per_ip_limit_rejected").increment(0);
     metrics::counter!("certstream_log_health_checks_failed").increment(0);
     metrics::counter!("certstream_duplicates_filtered").increment(0);
+    metrics::counter!("certstream_malformed_san_total").increment(0);
     metrics::counter!("certstream_static_ct_checkpoint_errors").increment(0);
     // Subscriber-side losses. Zero here is a real answer ("nobody missed
     // anything"), and without the pre-init it is indistinguishable from
@@ -357,7 +359,13 @@ async fn main() {
     let ct_log_config = Arc::new(config.ct_log.clone());
     let log_tracker = Arc::new(LogTracker::new());
     let server_stats = Arc::new(ServerStats::new());
-    let cert_cache = Arc::new(CertificateCache::new(config.api.cache_capacity));
+    // The REST API is the only reader of the cache.
+    let cache_capacity = if config.protocols.api {
+        config.api.cache_capacity
+    } else {
+        0
+    };
+    let cert_cache = Arc::new(CertificateCache::new(cache_capacity));
     let resume_buffer = resume::ResumeBuffer::new(config.resume_seconds);
     if resume_buffer.is_some() {
         info!(seconds = config.resume_seconds, "lite stream resume buffer enabled");
