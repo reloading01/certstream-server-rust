@@ -620,8 +620,10 @@ pub fn broadcast_cert(msg: CertificateMessage, cached: CachedCert, to: &Broadcas
         // this counter and `bytes_sent` is exactly that waste: measured at
         // 26.8 GB serialized against 555 MB actually sent over two hours with
         // one domains-only subscriber and all three formats enabled.
-        let serialized_size =
-            serialized.full.len() + serialized.lite.len() + serialized.domains_only.len();
+        let serialized_size = serialized.full.len()
+            + serialized.lite.len()
+            + serialized.domains_only.len()
+            + serialized.v2.len();
         let _ = tx.send(serialized);
         stats.messages_sent.fetch_add(1, Ordering::Relaxed);
         stats
@@ -743,6 +745,41 @@ mod broadcast_tests {
             0,
             "messages_sent must stay at 0 when no subscribers"
         );
+        let page = recorder.handle().render();
+        let labels = r#"{log="t",source_id="id"}"#;
+        for series in [
+            format!("certstream_certificates_processed_total{labels} 1"),
+            format!("certstream_messages_sent{labels} 0"),
+        ] {
+            assert!(page.lines().any(|line| line == series), "{series}: {page}");
+        }
+    }
+
+    #[test]
+    fn the_v2_payload_counts_as_serialized() {
+        let (tx, mut rx) = broadcast::channel::<Arc<PreSerializedMessage>>(16);
+        let stats = ServerStats::new();
+        broadcast_cert(
+            dummy_msg(),
+            dummy_cached(),
+            &BroadcastTargets {
+                tx: &tx,
+                cache: &CertificateCache::new(10),
+                stats: &stats,
+                counters: &LogCounters::new("t", "id"),
+                streams: &StreamConfig {
+                    full: false,
+                    lite: false,
+                    domains_only: false,
+                    v2: true,
+                },
+                retain_leaf: false,
+                resume: None,
+            },
+        );
+        let v2 = rx.try_recv().unwrap().v2.len() as u64;
+        assert!(v2 > 0);
+        assert_eq!(stats.bytes_serialized.load(Ordering::Relaxed), v2);
     }
 
     /// With a live subscriber, broadcast_cert must serialise and increment.
