@@ -3,19 +3,21 @@
 //! Standard permessage-deflate keeps one compressor per connection, so its
 //! CPU cost grows with the subscriber count. Here each stream format is
 //! compressed once, by one task, and every negotiating subscriber is sent the
-//! same bytes. The compressors are reset every [`EPOCH`] messages. A
-//! subscriber starts at a reset, and after losing messages waits for the next
+//! same bytes. The compressors are reset every [`EPOCH`] messages, and for a
+//! new subscriber if that was not just done. A subscriber starts at a reset, and after losing messages waits for the next
 //! one: from a reset on, the compressed stream refers to nothing it has not
 //! received, which is the only thing its decompressor's window has to agree
 //! with.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use flate2::{Compress, Compression, FlushCompress};
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
+use tokio::time::Instant;
 use tracing::{debug, info};
 
 use crate::lag_policy::UpstreamGap;
@@ -26,6 +28,10 @@ use crate::models::PreSerializedMessage;
 /// public stream and within 3% of never resetting (measured on 60 s of live
 /// lite traffic: 288 B/msg against 281 B/msg).
 pub const EPOCH: u64 = 128;
+
+/// Least time between resets made for new subscribers. A stream too slow to
+/// finish an epoch in this time would otherwise keep them waiting.
+const JOIN_RESET_EVERY: Duration = Duration::from_millis(250);
 
 /// The value of `Sec-WebSocket-Extensions` in the 101 response.
 pub const EXTENSION_RESPONSE: &str = "permessage-deflate";
@@ -93,6 +99,7 @@ fn acceptable_offer(offer: &str) -> bool {
 struct Encoder {
     compressors: [Compress; 4],
     since_reset: u64,
+    reset_at: Instant,
     reset_pending: bool,
 }
 
@@ -101,6 +108,7 @@ impl Encoder {
         Self {
             compressors: std::array::from_fn(|_| Compress::new(Compression::default(), false)),
             since_reset: 0,
+            reset_at: Instant::now(),
             reset_pending: true,
         }
     }
@@ -121,6 +129,7 @@ impl Encoder {
                 c.reset();
             }
             self.since_reset = 0;
+            self.reset_at = Instant::now();
             self.reset_pending = false;
         }
         self.since_reset += 1;
@@ -166,6 +175,8 @@ pub struct DeflateHub {
     out: broadcast::Sender<Arc<DeflatedMessage>>,
     dispatching: Mutex<bool>,
     seats: [AtomicUsize; 4],
+    /// A subscriber is waiting for its first reset.
+    joined: AtomicBool,
     /// Messages the task missed, and so every subscriber with it.
     upstream_gap: Arc<AtomicU64>,
 }
@@ -191,6 +202,7 @@ impl DeflateHub {
             out: broadcast::channel(capacity).0,
             dispatching: Mutex::new(false),
             seats: Default::default(),
+            joined: AtomicBool::new(false),
             upstream_gap: Default::default(),
         })
     }
@@ -204,6 +216,7 @@ impl DeflateHub {
             rx: self.out.subscribe(),
             upstream_gap: UpstreamGap::new(&self.upstream_gap),
         };
+        self.joined.store(true, Ordering::Release);
         if !*dispatching {
             *dispatching = true;
             self.clone().spawn_dispatcher();
@@ -238,6 +251,11 @@ impl DeflateHub {
                     }
                 }
 
+                if encoder.reset_at.elapsed() >= JOIN_RESET_EVERY
+                    && self.joined.swap(false, Ordering::Acquire)
+                {
+                    encoder.reset_next();
+                }
                 let active = std::array::from_fn(|i| self.seats[i].load(Ordering::Relaxed) > 0);
                 let _ = self.out.send(Arc::new(encoder.encode(&msg, active)));
             }
@@ -285,6 +303,25 @@ mod tests {
             out.reserve(out.capacity());
         }
         String::from_utf8(out).unwrap()
+    }
+
+    /// On a server that reads one small log a whole epoch can take hours.
+    #[tokio::test(start_paused = true)]
+    async fn a_subscriber_joining_a_quiet_stream_gets_the_next_message() {
+        let (tx, _rx) = broadcast::channel(16);
+        let hub = DeflateHub::new(tx.clone(), 16);
+        let mut first = hub.subscribe(Format::Lite);
+        for i in 0..3 {
+            let _ = tx.send(Arc::new(msg(i)));
+            first.rx.recv().await.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+
+        let mut second = hub.subscribe(Format::Lite);
+        let _ = tx.send(Arc::new(msg(3)));
+        assert!(second.rx.recv().await.unwrap().boundary);
+        let _ = tx.send(Arc::new(msg(4)));
+        assert!(!second.rx.recv().await.unwrap().boundary);
     }
 
     /// A subscriber that joins mid-epoch and one that loses messages both
