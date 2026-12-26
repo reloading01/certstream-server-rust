@@ -11,10 +11,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::io::{AsyncWriteExt, BufWriter};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::CtLogConfig;
-use crate::ct::{parse_leaf_input_with_options, CtLog, LogType};
+use crate::ct::{parse_leaf_input_with_options, read_body, CtLog, FetchError, LogType};
 use crate::ct::static_ct::{decompress_tile, parse_tile_leaves, tile_url};
 use crate::models::{
     CertificateData, CertificateMessage, Source, Verification, VerificationState,
@@ -22,6 +22,11 @@ use crate::models::{
 
 /// Entries per static-CT data tile, fixed by the spec.
 const TILE_WIDTH: u64 = 256;
+
+/// Limit for one response, after decompression.
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 
 pub struct BackfillRequest {
     pub start: u64,
@@ -36,6 +41,17 @@ pub struct BackfillReport {
     pub written: u64,
     pub unparseable: u64,
     pub fetch_failures: u64,
+    /// Inclusive index ranges that were asked for and not read.
+    pub missing: Vec<(u64, u64)>,
+}
+
+impl BackfillReport {
+    fn miss(&mut self, start: u64, end: u64) {
+        match self.missing.last_mut() {
+            Some(last) if last.1 + 1 == start => last.1 = end,
+            _ => self.missing.push((start, end)),
+        }
+    }
 }
 
 /// Pick the one log the request names. Ambiguity is an error rather than a
@@ -106,7 +122,11 @@ pub async fn run(
     // than the streaming server would.
     let operator = crate::ct::normalize_operator(&log.operator);
     let pace = Duration::from_millis(crate::ct::operator_interval_ms(config, &operator));
-    let timeout = Duration::from_secs(config.request_timeout_secs);
+    let fetcher = Fetcher {
+        client,
+        config,
+        pace,
+    };
 
     info!(
         log = %log.description,
@@ -116,24 +136,19 @@ pub async fn run(
     );
 
     let mut report = BackfillReport {
-        requested: req.end - req.start + 1,
+        requested: (req.end - req.start).saturating_add(1),
         written: 0,
         unparseable: 0,
         fetch_failures: 0,
+        missing: Vec::new(),
     };
 
     match log.log_type {
         LogType::Rfc6962 => {
-            backfill_rfc6962(
-                &req, &base_url, &source, config, client, timeout, pace, &mut out, &mut report,
-            )
-            .await?
+            backfill_rfc6962(&req, &base_url, &source, &fetcher, &mut out, &mut report).await?
         }
         LogType::StaticCt => {
-            backfill_static_ct(
-                &req, &base_url, &source, config, client, timeout, pace, &mut out, &mut report,
-            )
-            .await?
+            backfill_static_ct(&req, &base_url, &source, &fetcher, &mut out, &mut report).await?
         }
     }
 
@@ -170,6 +185,81 @@ impl<W: tokio::io::AsyncWrite + Unpin + Send> AsyncWrite for BufWriter<W> {
     }
 }
 
+struct FetchFailure {
+    reason: String,
+    asked_too_much: bool,
+    retry_after: Duration,
+}
+
+impl From<String> for FetchFailure {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            asked_too_much: false,
+            retry_after: Duration::ZERO,
+        }
+    }
+}
+
+impl From<FetchError> for FetchFailure {
+    fn from(e: FetchError) -> Self {
+        Self {
+            asked_too_much: e.asked_too_much(),
+            ..e.to_string().into()
+        }
+    }
+}
+
+struct Fetcher<'a> {
+    client: &'a reqwest::Client,
+    config: &'a CtLogConfig,
+    pace: Duration,
+}
+
+impl Fetcher<'_> {
+    /// GET `url` and `parse` its body, trying again as `ct_log.retry_*` says. A
+    /// body `parse` rejects is a failed attempt too: proxies answer 200 with HTML.
+    async fn get<T>(
+        &self,
+        url: &str,
+        parse: impl Fn(Bytes) -> Result<T, String>,
+    ) -> Result<T, FetchFailure> {
+        let mut delay = Duration::from_millis(self.config.retry_initial_delay_ms);
+        let max_delay = Duration::from_millis(self.config.retry_max_delay_ms);
+        let mut attempts_left = self.config.retry_max_attempts.max(1);
+        loop {
+            let body = self.body(url).await;
+            let parsed = body.and_then(|body| Ok(parse(body)?));
+            attempts_left -= 1;
+            match parsed {
+                Err(failure) if attempts_left > 0 => {
+                    debug!(url = %url, error = %failure.reason, "request failed; trying again");
+                    let wait = delay.max(failure.retry_after).max(self.pace);
+                    tokio::time::sleep(wait).await;
+                    delay = (delay * 2).min(max_delay);
+                }
+                done => return done,
+            }
+        }
+    }
+
+    async fn body(&self, url: &str) -> Result<Bytes, FetchFailure> {
+        let timeout = Duration::from_secs(self.config.request_timeout_secs);
+        let request = self.client.get(url).timeout(timeout);
+        let resp = request.send().await.map_err(FetchError::from)?;
+        let status = resp.status();
+        if !status.is_success() {
+            let retry_after = resp.headers().get("retry-after");
+            let secs = retry_after.and_then(|v| v.to_str().ok()?.trim().parse().ok());
+            return Err(FetchFailure {
+                retry_after: Duration::from_secs(secs.unwrap_or(0)).min(MAX_RETRY_AFTER),
+                ..format!("HTTP {status}").into()
+            });
+        }
+        Ok(read_body(resp, MAX_BODY_BYTES).await?)
+    }
+}
+
 /// Every backfilled record carries the same honest verification state: this
 /// tool reads entries back, it does not prove them.
 fn backfill_verification(log_type: LogType) -> Verification {
@@ -182,15 +272,11 @@ fn backfill_verification(log_type: LogType) -> Verification {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn backfill_rfc6962(
     req: &BackfillRequest,
     base_url: &str,
     source: &Arc<Source>,
-    config: &CtLogConfig,
-    client: &reqwest::Client,
-    timeout: Duration,
-    pace: Duration,
+    fetcher: &Fetcher<'_>,
     out: &mut Box<dyn AsyncWrite>,
     report: &mut BackfillReport,
 ) -> Result<(), String> {
@@ -205,36 +291,41 @@ async fn backfill_rfc6962(
     }
 
     let verification = backfill_verification(LogType::Rfc6962);
-    let batch = config.batch_size.max(1);
+    let mut batch = fetcher.config.batch_size.max(1);
     let mut index = req.start;
 
     while index <= req.end {
-        let last = (index + batch - 1).min(req.end);
+        let last = index.saturating_add(batch - 1).min(req.end);
         let url = format!("{base_url}/ct/v1/get-entries?start={index}&end={last}");
 
-        let body = match client.get(&url).timeout(timeout).send().await {
-            Ok(resp) if resp.status().is_success() => resp.text().await.map_err(|e| e.to_string()),
-            Ok(resp) => Err(format!("HTTP {}", resp.status())),
-            Err(e) => Err(e.to_string()),
-        };
-        let body = match body {
-            Ok(b) => b,
+        let fetched = fetcher.get(&url, |body| {
+            serde_json::from_slice::<Entries>(&body)
+                .map(|e| e.entries)
+                .map_err(|e| format!("malformed get-entries response: {e}"))
+        });
+        let entries = match fetched.await {
+            Ok(entries) if entries.is_empty() => {
+                warn!(index, "log returned no entries; stopping");
+                break;
+            }
+            Ok(entries) => entries,
+            Err(e) if e.asked_too_much && last > index => {
+                batch = (last - index).div_ceil(2);
+                debug!(url = %url, error = %e.reason, batch, "asking for fewer entries at once");
+                tokio::time::sleep(fetcher.pace).await;
+                continue;
+            }
             Err(e) => {
-                warn!(url = %url, error = %e, "get-entries failed; skipping window");
+                warn!(url = %url, error = %e.reason, "get-entries failed; skipping window");
                 report.fetch_failures += 1;
-                index = last + 1;
-                tokio::time::sleep(pace).await;
+                report.miss(index, last);
+                index = last.saturating_add(1);
+                tokio::time::sleep(fetcher.pace).await;
                 continue;
             }
         };
 
-        let entries: Entries = serde_json::from_str(&body)
-            .map_err(|e| format!("malformed get-entries response at {index}: {e}"))?;
-        if entries.entries.is_empty() {
-            return Err(format!("log returned no entries at index {index}"));
-        }
-
-        for (offset, entry) in entries.entries.iter().enumerate() {
+        for (offset, entry) in entries.iter().enumerate() {
             let cert_index = index + offset as u64;
             if cert_index > req.end {
                 break;
@@ -267,21 +358,20 @@ async fn backfill_rfc6962(
             }
         }
 
-        index += entries.entries.len() as u64;
-        tokio::time::sleep(pace).await;
+        index += entries.len() as u64;
+        tokio::time::sleep(fetcher.pace).await;
+    }
+    if index <= req.end {
+        report.miss(index, req.end);
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn backfill_static_ct(
     req: &BackfillRequest,
     base_url: &str,
     source: &Arc<Source>,
-    _config: &CtLogConfig,
-    client: &reqwest::Client,
-    timeout: Duration,
-    pace: Duration,
+    fetcher: &Fetcher<'_>,
     out: &mut Box<dyn AsyncWrite>,
     report: &mut BackfillReport,
 ) -> Result<(), String> {
@@ -291,25 +381,35 @@ async fn backfill_static_ct(
 
     while tile_index <= last_tile {
         let url = tile_url(base_url, 0, tile_index, 0);
-        let body: Result<Bytes, String> = match client.get(&url).timeout(timeout).send().await {
-            Ok(resp) if resp.status().is_success() => resp.bytes().await.map_err(|e| e.to_string()),
-            Ok(resp) => Err(format!("HTTP {}", resp.status())),
-            Err(e) => Err(e.to_string()),
-        };
-        let body = match body {
-            Ok(b) => b,
+        let tile_start = tile_index * TILE_WIDTH;
+        let first = req.start.max(tile_start);
+        let last = req.end.min(tile_start + TILE_WIDTH - 1);
+
+        let expected = (last - tile_start + 1) as usize;
+        let fetched = fetcher.get(&url, |body| {
+            let leaves = parse_tile_leaves(Bytes::from(decompress_tile(&body).into_owned()));
+            if (expected..=TILE_WIDTH as usize).contains(&leaves.len()) {
+                Ok(leaves)
+            } else {
+                let found = leaves.len();
+                Err(format!(
+                    "tile holds {found} readable entries, expected {expected}"
+                ))
+            }
+        });
+        let leaves = match fetched.await {
+            Ok(leaves) => leaves,
             Err(e) => {
-                warn!(url = %url, error = %e, "tile fetch failed; skipping tile");
+                warn!(url = %url, error = %e.reason, "tile fetch failed; skipping tile");
                 report.fetch_failures += 1;
+                report.miss(first, last);
                 tile_index += 1;
-                tokio::time::sleep(pace).await;
+                tokio::time::sleep(fetcher.pace).await;
                 continue;
             }
         };
 
-        let decompressed = Bytes::from(decompress_tile(&body).into_owned());
-        let tile_start = tile_index * TILE_WIDTH;
-        for (offset, leaf) in parse_tile_leaves(decompressed).into_iter().enumerate() {
+        for (offset, leaf) in leaves.into_iter().enumerate() {
             let cert_index = tile_start + offset as u64;
             if cert_index < req.start {
                 continue;
@@ -346,7 +446,7 @@ async fn backfill_static_ct(
         }
 
         tile_index += 1;
-        tokio::time::sleep(pace).await;
+        tokio::time::sleep(fetcher.pace).await;
     }
     Ok(())
 }
@@ -433,5 +533,232 @@ mod tests {
             panic!("an inverted range must be rejected");
         };
         assert!(err.contains("before start"), "{err}");
+    }
+
+    type Reply = (u16, Vec<u8>);
+
+    /// A log on localhost. `reply` gets a request's path with its query, and how
+    /// many times that path was asked for before.
+    struct FakeLog {
+        url: String,
+        requests: Arc<parking_lot::Mutex<Vec<String>>>,
+    }
+
+    impl FakeLog {
+        async fn start(reply: impl Fn(&str, usize) -> Reply + Send + Sync + 'static) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let requests: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
+            let seen = requests.clone();
+            let reply = Arc::new(reply);
+            let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+                let path = request.uri().path_and_query().unwrap().to_string();
+                let before = {
+                    let mut seen = seen.lock();
+                    seen.push(path.clone());
+                    seen.iter().filter(|p| **p == path).count() - 1
+                };
+                let (status, body) = reply(&path, before);
+                let gzipped = body.starts_with(&[0x1f, 0x8b]) && !path.starts_with("/tile");
+                async move {
+                    let mut response = axum::http::Response::builder().status(status);
+                    if gzipped {
+                        response = response.header("content-encoding", "gzip");
+                    }
+                    if status == 429 {
+                        response = response.header("retry-after", "1");
+                    }
+                    response.body(axum::body::Body::from(body)).unwrap()
+                }
+            });
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self { url, requests }
+        }
+
+        fn asked(&self, path: &str) -> usize {
+            self.requests.lock().iter().filter(|p| *p == path).count()
+        }
+    }
+
+    fn cert() -> Vec<u8> {
+        let cert = rcgen::generate_simple_self_signed(vec!["a.example".into()]).unwrap();
+        cert.cert.der().to_vec()
+    }
+
+    fn timestamped_entry(cert: &[u8]) -> Vec<u8> {
+        let mut entry = 1_760_000_000_000u64.to_be_bytes().to_vec();
+        entry.extend([0, 0]);
+        entry.extend(&(cert.len() as u32).to_be_bytes()[1..]);
+        entry.extend(cert);
+        entry.extend([0, 0]);
+        entry
+    }
+
+    /// The get-entries answer to `path` from a log of `size` entries.
+    fn entries(path: &str, cert: &[u8], size: u64) -> Reply {
+        use base64::Engine;
+        let query = path.split_once("start=").unwrap().1;
+        let (start, end) = query.split_once("&end=").unwrap();
+        let (start, end): (u64, u64) = (start.parse().unwrap(), end.parse().unwrap());
+        let mut leaf = vec![0, 0];
+        leaf.extend(timestamped_entry(cert));
+        let entry = serde_json::json!({
+            "leaf_input": base64::engine::general_purpose::STANDARD.encode(leaf),
+            "extra_data": "AAAA",
+        });
+        let count = (end + 1).min(size).saturating_sub(start) as usize;
+        let body = serde_json::json!({ "entries": vec![entry; count] });
+        (200, body.to_string().into_bytes())
+    }
+
+    fn tile(cert: &[u8], count: usize) -> Reply {
+        let mut leaf = timestamped_entry(cert);
+        leaf.extend([0, 0]);
+        (200, leaf.repeat(count))
+    }
+
+    fn sth(size: u64) -> Reply {
+        (200, format!("{{\"tree_size\":{size}}}").into_bytes())
+    }
+
+    fn static_log(url: &str) -> CtLog {
+        let log = serde_json::json!({"name": "tiled", "url": url});
+        serde_json::from_value::<crate::config::StaticCtLog>(log)
+            .unwrap()
+            .into()
+    }
+
+    fn quick() -> CtLogConfig {
+        CtLogConfig {
+            batch_size: 100,
+            default_operator_rate_limit_ms: 1,
+            retry_initial_delay_ms: 1,
+            ..CtLogConfig::default()
+        }
+    }
+
+    /// Runs a backfill of `start..=end`. Returns its result and the indexes in
+    /// the file it wrote.
+    async fn replay(
+        log: CtLog,
+        (start, end): (u64, u64),
+        config: &CtLogConfig,
+    ) -> (Result<BackfillReport, String>, Vec<u64>) {
+        static FILES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = FILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("certstream-backfill-{}-{n}.jsonl", std::process::id());
+        let out = std::env::temp_dir().join(name);
+        let request = BackfillRequest {
+            start,
+            end,
+            out: Some(out.clone()),
+        };
+        let report = run(request, log, config, &reqwest::Client::new()).await;
+        let lines = std::fs::read_to_string(&out).unwrap();
+        std::fs::remove_file(&out).unwrap();
+        let indexes = lines
+            .lines()
+            .map(|line| {
+                let record: serde_json::Value = serde_json::from_str(line).unwrap();
+                record["data"]["entry"]["index"].as_u64().unwrap()
+            })
+            .collect();
+        (report, indexes)
+    }
+
+    #[tokio::test]
+    async fn a_request_that_fails_once_is_repeated() {
+        let html = || (200, b"<html>busy</html>".to_vec());
+        for failure in [(503, vec![]), (429, vec![]), html()] {
+            let der = cert();
+            let first = failure.clone();
+            let server = FakeLog::start(move |path, before| match path {
+                "/ct/v1/get-sth" => sth(400),
+                "/ct/v1/get-entries?start=100&end=199" if before == 0 => first.clone(),
+                _ => entries(path, &der, 400),
+            })
+            .await;
+            let started = std::time::Instant::now();
+            let (report, written) = replay(log("rfc", &server.url), (0, 399), &quick()).await;
+            assert_eq!(written, Vec::from_iter(0..400), "{failure:?}");
+            assert_eq!(report.unwrap().fetch_failures, 0);
+            if failure.0 == 429 {
+                assert!(started.elapsed() >= Duration::from_secs(1), "Retry-After");
+            }
+
+            let der = cert();
+            let first = failure.clone();
+            let server = FakeLog::start(move |path, before| match path {
+                "/tile/data/001" if before == 0 => first.clone(),
+                _ => tile(&der, 256),
+            })
+            .await;
+            let (report, written) = replay(static_log(&server.url), (0, 767), &quick()).await;
+            assert_eq!(written, Vec::from_iter(0..768), "{failure:?}");
+            assert_eq!(report.unwrap().fetch_failures, 0);
+        }
+    }
+
+    /// Whatever one window answers with, the ones after it are read.
+    #[tokio::test]
+    async fn a_window_that_keeps_failing_is_skipped_after_the_configured_attempts() {
+        for failure in [(500, vec![]), (200, b"<html>".to_vec())] {
+            let der = cert();
+            let reply = failure.clone();
+            let server = FakeLog::start(move |path, _| match path {
+                "/ct/v1/get-sth" => sth(400),
+                "/ct/v1/get-entries?start=100&end=199" => reply.clone(),
+                _ => entries(path, &der, 400),
+            })
+            .await;
+            let (report, written) = replay(log("rfc", &server.url), (0, 399), &quick()).await;
+            assert_eq!(written, Vec::from_iter((0..100).chain(200..400)));
+            let report = report.unwrap();
+            assert_eq!(report.fetch_failures, 1, "{failure:?}");
+            assert_eq!(report.missing, [(100, 199)]);
+            assert_eq!(server.asked("/ct/v1/get-entries?start=100&end=199"), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn records_read_before_the_log_runs_out_are_written() {
+        let der = cert();
+        let server = FakeLog::start(move |path, _| match path {
+            "/ct/v1/get-sth" => (404, vec![]),
+            _ => entries(path, &der, 150),
+        })
+        .await;
+        let (report, written) = replay(log("rfc", &server.url), (0, 399), &quick()).await;
+        assert_eq!(written, Vec::from_iter(0..150));
+        assert_eq!(report.unwrap().missing, [(150, 399)]);
+    }
+
+    fn gzip(body: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(body).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// A page past the size limit is asked for in smaller parts, not lost.
+    #[tokio::test]
+    async fn an_oversized_page_is_not_read_whole() {
+        let der = cert();
+        let server = FakeLog::start(move |path, _| {
+            if path == "/ct/v1/get-sth" {
+                return sth(100);
+            }
+            let (status, mut body) = entries(path, &der, 100);
+            if path.ends_with("start=0&end=99") {
+                body.resize(MAX_BODY_BYTES + 1, b' ');
+                body = gzip(&body);
+            }
+            (status, body)
+        })
+        .await;
+        let (report, written) = replay(log("rfc", &server.url), (0, 99), &quick()).await;
+        assert_eq!(written, Vec::from_iter(0..100));
+        assert_eq!(report.unwrap().fetch_failures, 0);
+        assert_eq!(server.asked("/ct/v1/get-entries?start=0&end=49"), 1);
     }
 }

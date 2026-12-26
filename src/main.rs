@@ -1198,10 +1198,20 @@ async fn run_backfill(request: Result<cli::BackfillArgs, String>, config: &Confi
     match report {
         Ok(r) => {
             eprintln!(
-                "backfill complete: {} of {} entries written, {} unparseable, {} fetch failures",
-                r.written, r.requested, r.unparseable, r.fetch_failures
+                "backfill {}: {} of {} entries written, {} unparseable, {} fetch failures",
+                if r.missing.is_empty() {
+                    "complete"
+                } else {
+                    "incomplete"
+                },
+                r.written,
+                r.requested,
+                r.unparseable,
+                r.fetch_failures
             );
-            if r.fetch_failures > 0 {
+            if !r.missing.is_empty() {
+                let ranges: Vec<_> = r.missing.iter().map(|(a, b)| format!("{a}-{b}")).collect();
+                eprintln!("missing entries: {}", ranges.join(", "));
                 std::process::exit(1);
             }
         }
