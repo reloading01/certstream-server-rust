@@ -1034,8 +1034,8 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
     });
     let mut last_verified_tree: Option<(u64, tlog_tiles::Hash)> = None;
 
-    // Names-tiles mode. `None` until the first tile fetch settles it: a log
-    // that serves the extension is read that way from then on, one that 404s
+    // Names-tiles mode. `None` until the first tile settles it: a log whose
+    // names tile is usable is read that way, one that refuses a names tile
     // falls back to data tiles permanently rather than probing every poll.
     let names_mode = config.names_tiles == crate::config::NamesTiles::Prefer;
     let mut serves_names_tiles: Option<bool> = if names_mode { None } else { Some(false) };
@@ -1562,8 +1562,8 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
             }
 
             // Unknown (the first tile of a names-mode watcher) optimistically
-            // asks for names; a 404 settles it and the queue is rebuilt with
-            // data tiles.
+            // asks for names; a refusal settles it and the queue is rebuilt
+            // with data tiles.
             let want_names = serves_names_tiles.unwrap_or(names_mode);
             next_unqueued = next_unqueued.max(current_index);
             while queued.len() < depth && next_unqueued < read_to {
@@ -1612,11 +1612,16 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                 if matches!(status.as_u16(), 404 | 410));
             let fetched = match outcome {
                 super::FetchOutcome::Body(b) => Ok(b),
+                // A store may answer 403 or 410 for an object it does not hold.
+                // A partial tile of a log known to serve names may just be deleted.
                 super::FetchOutcome::Http(status, _)
-                    if serves_names_tiles.is_none() && status.as_u16() == 404 =>
+                    if want_names
+                        && matches!(status.as_u16(), 403 | 404 | 410)
+                        && (serves_names_tiles.is_none() || entries_in_tile == 256) =>
                 {
                     info!(
                         log = %log.description,
+                        %status,
                         "log does not serve names tiles; using data tiles"
                     );
                     serves_names_tiles = Some(false);
@@ -1694,11 +1699,6 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
             counter_tiles.increment(1);
 
             if want_names {
-                if serves_names_tiles.is_none() {
-                    info!(log = %log.description, "reading names tiles (unauthenticated)");
-                    serves_names_tiles = Some(true);
-                }
-
                 let tile_start_index = tile_index * 256;
                 let skip = current_index.saturating_sub(tile_start_index) as usize;
                 let slots = match tokio::task::spawn_blocking(move || {
@@ -1723,9 +1723,19 @@ pub async fn run_static_ct_watcher(log: CtLog, ctx: WatcherContext) {
                         expected = entries_in_tile,
                         "names tile entry count mismatch; skipping"
                     );
+                    if serves_names_tiles.is_none() {
+                        serves_names_tiles = Some(false);
+                        queued.clear();
+                        next_unqueued = current_index;
+                        continue;
+                    }
                     health.record_failure(config.unhealthy_threshold);
                     sleep(health.get_backoff()).await;
                     break 'tile_loop;
+                }
+                if serves_names_tiles.is_none() {
+                    info!(log = %log.description, "reading names tiles (unauthenticated)");
+                    serves_names_tiles = Some(true);
                 }
                 health.record_success(config.healthy_threshold);
 

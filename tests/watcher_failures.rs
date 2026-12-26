@@ -11,7 +11,8 @@ use axum::extract::{Request, State};
 use axum::http::Response;
 use certstream_server_rust::api::{CertificateCache, LogStatus, LogTracker, ServerStats};
 use certstream_server_rust::config::{
-    CtLogConfig, CustomCtLog, MerkleVerification, StateRecovery, StaticCtLog, StreamConfig,
+    CtLogConfig, CustomCtLog, MerkleVerification, NamesTiles, StateRecovery, StaticCtLog,
+    StreamConfig,
 };
 use certstream_server_rust::ct::static_ct::{IssuerCache, run_static_ct_watcher};
 use certstream_server_rust::ct::watcher::run_watcher_with_cache;
@@ -500,4 +501,39 @@ async fn a_tile_that_never_decodes_turns_the_log_unhealthy() {
     secs(60).await;
     assert_eq!(watch.index(), 512);
     assert_eq!(watch.status().status, "unhealthy");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unusable_names_tile_falls_back_to_the_data_tiles() {
+    let names = "{\"Timestamp\":1,\"DNS\":[\"a.example\"]}\n".repeat(256);
+    // Status and body from the given names tile on. A page in place of a later
+    // tile is left out: that is a failed read, not a tile the log does not have.
+    for (status, body, from) in [
+        (404, "", 0),
+        (404, "", 3),
+        (403, "", 0),
+        (403, "", 3),
+        (410, "", 0),
+        (200, "<html>no such object</html>", 0),
+    ] {
+        let names = names.clone();
+        let log = FakeLog::start(|host| {
+            move |_, path: &str| match path.strip_prefix("/tile/names/") {
+                Some(tile) if tile.parse::<u64>().unwrap() < from => Reply::ok(names.clone()),
+                Some(_) => Reply {
+                    status,
+                    ..Reply::ok(body)
+                },
+                None if path == "/checkpoint" => Kind::StaticCt.head(&host, 2560),
+                None => Reply::ok(data_tile(256, 4)),
+            }
+        })
+        .await;
+        let config = CtLogConfig {
+            names_tiles: NamesTiles::Prefer,
+            ..CtLogConfig::default()
+        };
+        let watch = Watch::start(Kind::StaticCt, &log, Some(0), config);
+        watch.reaches(2560, 60).await;
+    }
 }
