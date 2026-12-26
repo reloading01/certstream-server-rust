@@ -27,6 +27,12 @@ const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 
+/// Windows that may fail one after the other when the log's size is unknown.
+const FAILURES_PAST_THE_END: u32 = 10;
+
+/// Answers in a row after which a page size cut down earlier is doubled.
+const GROW_AFTER_PAGES: u32 = 16;
+
 pub struct BackfillRequest {
     pub start: u64,
     /// Inclusive.
@@ -129,10 +135,11 @@ pub async fn run(
     // than the streaming server would.
     let operator = crate::ct::normalize_operator(&log.operator);
     let pace = Duration::from_millis(crate::ct::operator_interval_ms(config, &operator));
-    let fetcher = Fetcher {
+    let mut fetcher = Fetcher {
         client,
         config,
         pace,
+        size_known: false,
         cancel,
     };
 
@@ -158,6 +165,7 @@ pub async fn run(
             None
         }
     };
+    fetcher.size_known = tree_size.is_some();
     fetcher.pause(pace).await;
 
     let asked_end = req.end;
@@ -193,7 +201,7 @@ pub async fn run(
         report.miss(head.max(req.start), asked_end);
     }
 
-    out.flush_all().await.map_err(|e| e.to_string())?;
+    unless_stuck(cancel, out.flush_all()).await?;
     Ok(report)
 }
 
@@ -255,11 +263,17 @@ struct Fetcher<'a> {
     client: &'a reqwest::Client,
     config: &'a CtLogConfig,
     pace: Duration,
+    /// Otherwise a range may reach far past the log's end, and only failures tell.
+    size_known: bool,
     /// Cuts every request and wait short. What was read by then is still written.
     cancel: &'a CancellationToken,
 }
 
 impl Fetcher<'_> {
+    fn gives_up(&self, failed_in_a_row: u32) -> bool {
+        !self.size_known && failed_in_a_row >= FAILURES_PAST_THE_END
+    }
+
     async fn pause(&self, wait: Duration) {
         let _ = tokio::time::timeout(wait, self.cancel.cancelled()).await;
     }
@@ -368,7 +382,10 @@ async fn backfill_rfc6962(
     }
 
     let verification = backfill_verification(LogType::Rfc6962);
-    let mut batch = fetcher.config.batch_size.max(1);
+    let max_batch = fetcher.config.batch_size.max(1);
+    let mut batch = max_batch;
+    let mut full_pages = 0;
+    let mut failed_in_a_row = 0;
     let mut index = req.start;
 
     while index <= req.end && !fetcher.cancel.is_cancelled() {
@@ -376,9 +393,13 @@ async fn backfill_rfc6962(
         let url = format!("{base_url}/ct/v1/get-entries?start={index}&end={last}");
 
         let fetched = fetcher.get(&url, |body| {
-            serde_json::from_slice::<Entries>(&body)
-                .map(|e| e.entries)
-                .map_err(|e| format!("malformed get-entries response: {e}"))
+            match serde_json::from_slice::<Entries>(&body) {
+                Ok(page) if page.entries.is_empty() && fetcher.size_known => {
+                    Err("log returned no entries".to_string())
+                }
+                Ok(page) => Ok(page.entries),
+                Err(e) => Err(format!("malformed get-entries response: {e}")),
+            }
         });
         let entries = match fetched.await {
             Ok(entries) if entries.is_empty() => {
@@ -389,6 +410,7 @@ async fn backfill_rfc6962(
             Err(_) if fetcher.cancel.is_cancelled() => break,
             Err(e) if e.asked_too_much && last > index => {
                 batch = (last - index).div_ceil(2);
+                full_pages = 0;
                 debug!(url = %url, error = %e.reason, batch, "asking for fewer entries at once");
                 fetcher.pause(fetcher.pace).await;
                 continue;
@@ -398,6 +420,10 @@ async fn backfill_rfc6962(
                 report.fetch_failures += 1;
                 report.miss(index, last);
                 index = last.saturating_add(1);
+                failed_in_a_row += 1;
+                if fetcher.gives_up(failed_in_a_row) {
+                    break;
+                }
                 fetcher.pause(fetcher.pace).await;
                 continue;
             }
@@ -430,12 +456,18 @@ async fn backfill_rfc6962(
                             verification,
                         },
                     };
-                    write_record(out, &msg, report).await?;
+                    write_record(out, &msg, report, fetcher.cancel).await?;
                 }
                 None => report.unparseable += 1,
             }
         }
 
+        failed_in_a_row = 0;
+        full_pages += 1;
+        if full_pages == GROW_AFTER_PAGES {
+            full_pages = 0;
+            batch = (batch * 2).min(max_batch);
+        }
         index += entries.len() as u64;
         fetcher.pause(fetcher.pace).await;
     }
@@ -457,6 +489,7 @@ async fn backfill_static_ct(
     let verification = backfill_verification(LogType::StaticCt);
     let mut tile_index = req.start / TILE_WIDTH;
     let last_tile = req.end / TILE_WIDTH;
+    let mut failed_in_a_row = 0;
 
     while tile_index <= last_tile && !fetcher.cancel.is_cancelled() {
         let url = tile_url(base_url, 0, tile_index, 0);
@@ -495,6 +528,10 @@ async fn backfill_static_ct(
                 report.fetch_failures += 1;
                 report.miss(first, last);
                 tile_index += 1;
+                failed_in_a_row += 1;
+                if fetcher.gives_up(failed_in_a_row) {
+                    break;
+                }
                 fetcher.pause(fetcher.pace).await;
                 continue;
             }
@@ -530,12 +567,13 @@ async fn backfill_static_ct(
                             verification,
                         },
                     };
-                    write_record(out, &msg, report).await?;
+                    write_record(out, &msg, report, fetcher.cancel).await?;
                 }
                 None => report.unparseable += 1,
             }
         }
 
+        failed_in_a_row = 0;
         tile_index += 1;
         fetcher.pause(fetcher.pace).await;
     }
@@ -549,13 +587,27 @@ async fn write_record(
     out: &mut Box<dyn AsyncWrite>,
     msg: &CertificateMessage,
     report: &mut BackfillReport,
+    cancel: &CancellationToken,
 ) -> Result<(), String> {
     let line = msg.to_v2_json().map_err(|e| e.to_string())?;
-    out.write_line(line.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
+    unless_stuck(cancel, out.write_line(line.as_bytes())).await?;
     report.written += 1;
     Ok(())
+}
+
+/// A write that nobody reads must not outlive the signal to stop for long.
+async fn unless_stuck(
+    cancel: &CancellationToken,
+    write: impl Future<Output = std::io::Result<()>>,
+) -> Result<(), String> {
+    let stuck = async {
+        cancel.cancelled().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    };
+    tokio::select! {
+        written = write => written.map_err(|e| e.to_string()),
+        () = stuck => Err("interrupted while nothing reads the output".to_string()),
+    }
 }
 
 fn now_secs() -> f64 {
@@ -891,6 +943,63 @@ mod tests {
         assert_eq!(written, Vec::from_iter(0..100));
         assert_eq!(report.unwrap().fetch_failures, 0);
         assert_eq!(server.asked("/ct/v1/get-entries?start=0&end=49"), 1);
+    }
+
+    #[tokio::test]
+    async fn pages_grow_back_after_the_log_was_slow() {
+        let der = cert();
+        let too_big = gzip(&vec![b' '; MAX_BODY_BYTES + 1]);
+        let fake = FakeLog::start(move |path, _| match path {
+            "/ct/v1/get-sth" => sth(3_000),
+            "/ct/v1/get-entries?start=0&end=99" | "/ct/v1/get-entries?start=0&end=49" => {
+                (200, too_big.clone())
+            }
+            _ => entries(path, &der, 3_000),
+        })
+        .await;
+        let (report, indexes) = replay(log("Fake", &fake.url), (0, 2_999), &quick()).await;
+        assert!(report.unwrap().missing.is_empty());
+        assert_eq!(indexes, (0..3_000).collect::<Vec<_>>());
+        let requests = fake.requests.lock().len();
+        assert!(requests < 60, "{requests} requests");
+    }
+
+    #[tokio::test]
+    async fn one_empty_answer_does_not_end_the_job() {
+        let der = cert();
+        let fake = FakeLog::start(move |path, before| match path {
+            "/ct/v1/get-sth" => sth(300),
+            "/ct/v1/get-entries?start=100&end=199" if before == 0 => entries(path, &der, 0),
+            _ => entries(path, &der, 300),
+        })
+        .await;
+        let (report, indexes) = replay(log("Fake", &fake.url), (0, 299), &quick()).await;
+        assert!(report.unwrap().missing.is_empty());
+        assert_eq!(indexes.len(), 300);
+    }
+
+    /// Nothing tells how far such a log goes, so the range could be endless.
+    #[tokio::test]
+    async fn a_log_that_never_answers_is_given_up_on() {
+        let fake = FakeLog::start(|_, _| (503, Vec::new())).await;
+        for log in [log("Fake", &fake.url), static_log(&fake.url)] {
+            let (report, indexes) = replay(log, (300, u64::MAX - 1), &quick()).await;
+            assert_eq!(report.unwrap().missing, [(300, u64::MAX - 1)]);
+            assert!(indexes.is_empty());
+        }
+    }
+
+    /// A reader that keeps the pipe open without reading must not make the
+    /// job deaf to a signal.
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_job_does_not_wait_for_a_reader_that_is_stuck() {
+        let (writer, _reader) = tokio::io::duplex(16);
+        let mut out: Box<dyn AsyncWrite> = Box::new(BufWriter::with_capacity(1, writer));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let write = unless_stuck(&cancel, out.write_line(&[b'x'; 64]));
+        let write = tokio::time::timeout(Duration::from_secs(60), write);
+        assert!(write.await.expect("still waiting").is_err());
     }
 
     fn checkpoint(origin: &str, size: u64) -> Reply {

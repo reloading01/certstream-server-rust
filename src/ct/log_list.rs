@@ -297,9 +297,9 @@ pub fn operator_interval_ms(config: &CtLogConfig, operator: &str) -> u64 {
 /// A local override that declares an expected CT log ID and matches a discovered
 /// log must agree on the non-replaceable identity fields: transport and — when the
 /// override explicitly declares one — the checkpoint `log_origin`. Another fetch
-/// URL is only warned about: the log ID says it is the same log. An override that omits `log_origin` (deriving it) is not checked,
-/// so the common `mon.*` monitoring vs `log.*` submission split never false-flags;
-/// but an explicitly declared origin that contradicts the signed catalog's
+/// URL is only warned about: the log ID says it is the same log. An override that
+/// omits `log_origin` (deriving it) is not checked, so the common `mon.*`
+/// monitoring vs `log.*` submission split never false-flags; but an explicitly declared origin that contradicts the signed catalog's
 /// submission origin for the same log ID is a conflict, since the origin is the
 /// static-CT checkpoint signature domain.
 pub fn local_override_conflicts(discovered: &[CtLog], overrides: &[CtLog]) -> Vec<String> {
