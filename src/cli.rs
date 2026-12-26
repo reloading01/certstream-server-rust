@@ -64,24 +64,37 @@ impl CliArgs {
         println!("OPTIONS:");
         println!("    --validate-config    Validate configuration and exit");
         println!("    --dry-run            Start server without connecting to CT logs");
-        println!("    --export-metrics     Export current metrics and exit (output is empty on cold start)");
+        println!(
+            "    --export-metrics     Print the startup counters in Prometheus format and exit"
+        );
         println!("    --backfill           Replay one log's index range as JSONL and exit");
+        println!("                         (exit code 1 when any entry could not be read)");
         println!("        --log <ID>       CT log URL, log ID, or a substring of its name");
         println!("        --start <N>      First entry index, inclusive");
         println!("        --end <N>        Last entry index, inclusive");
-        println!("        --out <PATH>     Output file (default: stdout)");
+        println!("        --out <PATH>     Output file (default: stdout, with the log on stderr)");
         println!("    -V, --version        Print version information");
         println!("    -h, --help           Print help information");
         println!();
         println!("ENVIRONMENT VARIABLES:");
-        println!("    CERTSTREAM_CONFIG              Path to config file");
+        println!(
+            "    CERTSTREAM_CONFIG              Path to config file (default: config.yaml, config.yml"
+        );
+        println!("                                   or /etc/certstream/config.yaml)");
         println!("    CERTSTREAM_HOST                Server host (default: 0.0.0.0)");
         println!("    CERTSTREAM_PORT                Server port (default: 8080)");
         println!("    CERTSTREAM_LOG_LEVEL           Log level (default: info)");
         println!("    CERTSTREAM_BUFFER_SIZE         Broadcast buffer size (default: 1000)");
         println!("    CERTSTREAM_USER_AGENT          Override the outbound HTTP User-Agent");
+        println!("    CERTSTREAM_CT_LOG_STATE_FILE   File that keeps the log positions");
+        println!("                                   (default: certstream_state.json)");
+        println!("    CERTSTREAM_AUTH_ENABLED        Require a token (default: false)");
+        println!("    CERTSTREAM_AUTH_TOKENS         Accepted tokens, separated by commas");
+        println!("    CERTSTREAM_TLS_CERT            TLS certificate file (PEM)");
+        println!("    CERTSTREAM_TLS_KEY             TLS private key file (PEM)");
         println!();
-        println!("For more information, see: https://github.com/reloading01/certstream-server-rust");
+        println!("All settings: https://certstream.dev/docs.html#environment-variables");
+        println!("Source: https://github.com/reloading01/certstream-server-rust");
     }
 
     pub fn print_version() {
