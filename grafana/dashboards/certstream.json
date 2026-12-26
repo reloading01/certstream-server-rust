@@ -87,7 +87,7 @@
       "type": "stat",
       "targets": [
         {
-          "expr": "sum(rate(certstream_messages_sent[1m]))",
+          "expr": "sum(rate(certstream_certificates_processed_total[1m]))",
           "legendFormat": "",
           "refId": "A"
         }
@@ -139,7 +139,7 @@
       "type": "stat",
       "targets": [
         {
-          "expr": "sum(certstream_messages_sent)",
+          "expr": "sum(certstream_certificates_processed_total)",
           "legendFormat": "",
           "refId": "A"
         }
@@ -476,11 +476,11 @@
         }
       },
       "title": "Certificate Volume by Source",
-      "description": "Certificates received per second from each CT log source. Use Grafana time range to view hourly/daily/weekly breakdowns.",
+      "description": "New certificates per second from each CT log source, after cross-log dedup. Counted whether or not a client is connected.",
       "type": "timeseries",
       "targets": [
         {
-          "expr": "topk(15, rate(certstream_messages_sent[5m])) > 0",
+          "expr": "topk(15, rate(certstream_certificates_processed_total[5m])) > 0",
           "legendFormat": "{{log}}",
           "refId": "A"
         }
@@ -527,11 +527,11 @@
         }
       },
       "title": "Source Distribution (%)",
-      "description": "Percentage of total certificates contributed by each source over time.",
+      "description": "Share of new certificates contributed by each source.",
       "type": "timeseries",
       "targets": [
         {
-          "expr": "topk(10, rate(certstream_messages_sent[5m])) > 0",
+          "expr": "topk(10, rate(certstream_certificates_processed_total[5m]) / scalar(sum(rate(certstream_certificates_processed_total[5m])))) > 0",
           "legendFormat": "{{log}}",
           "refId": "A"
         }
@@ -575,11 +575,11 @@
         }
       },
       "title": "Total Certs by Source",
-      "description": "Total certificates received from each source since server start.",
+      "description": "New certificates from each source since server start.",
       "type": "piechart",
       "targets": [
         {
-          "expr": "topk(15, certstream_messages_sent) > 0",
+          "expr": "topk(15, certstream_certificates_processed_total) > 0",
           "legendFormat": "{{log}}",
           "refId": "A"
         }
@@ -681,7 +681,7 @@
       "type": "timeseries",
       "targets": [
         {
-          "expr": "sum(rate(certstream_messages_sent[1m]))",
+          "expr": "sum(rate(certstream_certificates_processed_total[1m]))",
           "legendFormat": "Unique certs/sec",
           "refId": "A"
         },
@@ -741,7 +741,7 @@
       "type": "timeseries",
       "targets": [
         {
-          "expr": "rate(certstream_duplicates_filtered[5m]) / clamp_min(sum(rate(certstream_messages_sent[5m])) + rate(certstream_duplicates_filtered[5m]), 1)",
+          "expr": "rate(certstream_duplicates_filtered[5m]) / clamp_min(sum(rate(certstream_certificates_processed_total[5m])) + rate(certstream_duplicates_filtered[5m]), 1)",
           "legendFormat": "Dedup ratio",
           "refId": "A"
         }
@@ -891,6 +891,11 @@
           "expr": "certstream_sse_connections",
           "legendFormat": "SSE",
           "refId": "D"
+        },
+        {
+          "expr": "certstream_ws_connections_v2",
+          "legendFormat": "V2",
+          "refId": "E"
         }
       ]
     },
@@ -1640,12 +1645,118 @@
       ]
     },
     {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "drawStyle": "line",
+            "fillOpacity": 20,
+            "gradientMode": "scheme",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 16,
+        "x": 0,
+        "y": 79
+      },
+      "id": 116,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "title": "Time since last successful read (top 15)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "topk(15, time() - (certstream_ct_log_last_success_timestamp_seconds > 0))",
+          "legendFormat": "{{log}}",
+          "refId": "A"
+        }
+      ],
+      "description": "Grows for a log that fails, times out or answers 429, and stays low for a quiet log that still answers. Logs never read since start are not drawn here; the panel on the right counts them."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "drawStyle": "line",
+            "fillOpacity": 20,
+            "gradientMode": "scheme",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 79
+      },
+      "id": 117,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "title": "Logs not read for 15 minutes",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "count(time() - certstream_ct_log_last_success_timestamp_seconds > 900) or vector(0)",
+          "legendFormat": "logs",
+          "refId": "A"
+        }
+      ],
+      "description": "Includes logs never read since start. Suggested alert: time() - certstream_ct_log_last_success_timestamp_seconds > 900 for 15m."
+    },
+    {
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 79
+        "y": 87
       },
       "id": 113,
       "title": "Bandwidth",
@@ -1678,7 +1789,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 80
+        "y": 88
       },
       "id": 114,
       "options": {
@@ -1736,7 +1847,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 80
+        "y": 88
       },
       "id": 115,
       "options": {
