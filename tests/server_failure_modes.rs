@@ -508,11 +508,8 @@ async fn tls_server_starts_and_completes_a_handshake() {
     std::fs::write(&cert, leaf.pem()).unwrap();
     std::fs::write(&key, leaf_key.serialize_pem()).unwrap();
 
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Below the ephemeral range, where no connection takes it meanwhile.
+    let port = 10_000 + (std::process::id() % 20_000) as u16;
     let mut child = server(&dir)
         .env("CERTSTREAM_PORT", port.to_string())
         .env("CERTSTREAM_TLS_CERT", &cert)

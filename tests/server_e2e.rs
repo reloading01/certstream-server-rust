@@ -7,11 +7,11 @@
 //! blocking HTTP client.
 
 use std::collections::HashMap;
-use std::net::TcpListener;
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Query, State};
@@ -32,11 +32,18 @@ fn empty_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// Pick an unused TCP port by binding ephemeral and immediately releasing.
-/// Not race-free vs other processes but adequate for a one-shot test.
+/// An unused port below the ephemeral range, where no other connection takes
+/// it meanwhile. Not found by binding it: on macOS a server that another test
+/// starts at that moment inherits the socket and keeps the port.
 fn pick_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-    l.local_addr().unwrap().port()
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let n = std::process::id() * 32 + NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = 10_000 + (n % 20_000) as u16;
+        if TcpStream::connect(("127.0.0.1", port)).is_err() {
+            return port;
+        }
+    }
 }
 
 struct ServerHandle(Child);
