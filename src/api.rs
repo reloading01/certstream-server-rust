@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
 
+use crate::ct::static_ct::tile_url;
 use crate::ct::watcher::{HealthStatus, LogHealth};
 use crate::models::{LeafCert, Subject};
 
@@ -109,6 +110,21 @@ pub struct CachedCert {
     pub seen: f64,
     pub source: Arc<crate::models::Source>,
     pub cert_index: u64,
+}
+
+impl CachedCert {
+    /// The link the streams carry for this entry. Static-CT logs serve no
+    /// `get-entries`, so theirs is the data tile that holds it.
+    fn cert_link(&self) -> String {
+        if self.source.log_type == "static_ct" {
+            return tile_url(&self.source.url, 0, self.cert_index / 256, 0);
+        }
+        format!(
+            "{}/ct/v1/get-entries?start={index}&end={index}",
+            self.source.url,
+            index = self.cert_index
+        )
+    }
 }
 
 pub struct CertificateCache {
@@ -405,10 +421,7 @@ pub async fn handle_cert(
 ) -> impl IntoResponse {
     match state.cache.get_by_hash(&hash) {
         Some(cert) => {
-            let cert_link = format!(
-                "{}/ct/v1/get-entries?start={}&end={}",
-                cert.source.url, cert.cert_index, cert.cert_index
-            );
+            let cert_link = cert.cert_link();
             Json(CertDetail {
                 fingerprint: cert.leaf.fingerprint.to_string(),
                 sha1: cert.leaf.sha1.clone(),
@@ -514,6 +527,26 @@ mod tests {
 
         let found2 = cache.get_by_hash("AABBCCDD");
         assert!(found2.is_some(), "uppercase lookup for mixed-case stored hash should succeed");
+    }
+
+    #[test]
+    fn cert_link_points_at_what_the_log_type_serves() {
+        let link = |log_type, cert_index| {
+            let mut cert = make_cert("AA", "BB", "CC");
+            Arc::get_mut(&mut cert.source).unwrap().log_type = log_type;
+            cert.cert_index = cert_index;
+            cert.cert_link()
+        };
+        assert_eq!(
+            link("rfc6962", 265),
+            "https://ct.test/log/ct/v1/get-entries?start=265&end=265"
+        );
+        assert_eq!(link("static_ct", 255), "https://ct.test/log/tile/data/000");
+        assert_eq!(link("static_ct", 256), "https://ct.test/log/tile/data/001");
+        assert_eq!(
+            link("static_ct", 316_049_408),
+            "https://ct.test/log/tile/data/x001/x234/568"
+        );
     }
 
     #[test]
