@@ -1,5 +1,6 @@
 use ahash::AHashSet;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use quick_cache::sync::Cache;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use smallvec::SmallVec;
@@ -7,7 +8,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use x509_parser::asn1_rs::{Any, Tag};
 use x509_parser::der_parser::oid;
 use x509_parser::extensions::ParsedExtension;
@@ -293,6 +294,27 @@ pub fn parse_certificate_with_options(der_bytes: &[u8], opts: ParseOptions) -> O
     })
 }
 
+/// Largest chain certificate kept for reuse. With the entry limit of
+/// `CHAIN_CERTS`, this bounds what a hostile log can make the server hold.
+const MAX_CACHED_CHAIN_DER: usize = 4 * 1024;
+
+/// Chain certificates by DER: RFC 6962 entries repeat their issuers in full.
+static CHAIN_CERTS: LazyLock<Cache<Box<[u8]>, Arc<ChainCert>>> = LazyLock::new(|| Cache::new(1024));
+
+fn parse_chain_cert(der_bytes: &[u8], opts: ParseOptions) -> Option<Arc<ChainCert>> {
+    // `extensions` differs without `parse_extensions`; only the default is kept.
+    let cacheable = opts.parse_extensions && der_bytes.len() <= MAX_CACHED_CHAIN_DER;
+    if cacheable && let Some(cert) = CHAIN_CERTS.get(der_bytes) {
+        return Some(cert);
+    }
+    let leaf = parse_certificate_with_options(der_bytes, opts)?;
+    let cert = Arc::new(ChainCert::from(leaf));
+    if cacheable {
+        CHAIN_CERTS.insert(der_bytes.into(), Arc::clone(&cert));
+    }
+    Some(cert)
+}
+
 fn parse_chain_from_bytes(
     bytes: &[u8],
     start_offset: usize,
@@ -335,9 +357,7 @@ fn parse_chain_from_bytes(
             include_der: false,
             parse_extensions: opts.parse_extensions,
         };
-        if let Some(leaf) = parse_certificate_with_options(cert_bytes, chain_opts) {
-            chain.push(Arc::new(ChainCert::from(leaf)));
-        }
+        chain.extend(parse_chain_cert(cert_bytes, chain_opts));
 
         offset += cert_len;
     }
@@ -1332,5 +1352,28 @@ mod tests {
         let chain = parse_chain_from_bytes(&extra, 0, ParseOptions::default());
         assert_eq!(chain.len(), 1, "should parse exactly one chain cert");
         assert_eq!(chain[0].subject.cn.as_deref(), Some("chain-test.com"));
+    }
+
+    #[test]
+    fn a_repeated_chain_certificate_is_parsed_once() {
+        let chain_of = |cert: &[u8]| {
+            let prefixed = |body: &[u8]| [&(body.len() as u32).to_be_bytes()[1..], body].concat();
+            parse_chain_from_bytes(&prefixed(&prefixed(cert)), 0, ParseOptions::default())
+        };
+
+        let issuer = generate_ca_cert_der("Shared Issuer");
+        let (first, second) = (chain_of(&issuer), chain_of(&issuer));
+        assert_eq!(second[0].subject.cn.as_deref(), Some("Shared Issuer"));
+        assert!(Arc::ptr_eq(&first[0], &second[0]));
+
+        let other = chain_of(&generate_ca_cert_der("Other Issuer"));
+        assert_eq!(other[0].subject.cn.as_deref(), Some("Other Issuer"));
+
+        // Too large to be worth holding, but still part of the chain.
+        let name = [COMMON_NAME, &der(0x0c, &[b'a'; MAX_CACHED_CHAIN_DER])].concat();
+        let large = raw_cert(ECDSA_SHA256, &name, &[]);
+        let (first, second) = (chain_of(&large), chain_of(&large));
+        assert_eq!(first[0].sha256, second[0].sha256);
+        assert!(!Arc::ptr_eq(&first[0], &second[0]));
     }
 }
