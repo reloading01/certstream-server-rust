@@ -2,7 +2,7 @@
 
 ## v1.8.0: Bug fixes, lower CPU usage and better monitoring
 
-**Release date:** TBD
+**Release date:** December 26, 2026
 
 This release fixes several issues that could go unnoticed in logs, metrics and `/health/deep`.
 
