@@ -881,44 +881,6 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::broadcast;
 
-    /// Reproduces the wire-level Lagged event the handle_socket loop relies
-    /// on: a sender that overruns the channel capacity while a receiver
-    /// doesn't drain must surface `RecvError::Lagged(n)` (not silently drop
-    /// messages, not `Closed`). This is the upstream behaviour the
-    /// disconnect logic counts on; if tokio ever changed it, the disconnect
-    /// path would never fire.
-    #[tokio::test]
-    async fn broadcast_emits_lagged_when_receiver_falls_behind() {
-        let (tx, mut rx) = broadcast::channel::<Arc<PreSerializedMessage>>(4);
-
-        let dummy = || {
-            Arc::new(PreSerializedMessage {
-                full: Utf8Bytes::from_static("f"),
-                lite: Utf8Bytes::from_static("l"),
-                domains_only: Utf8Bytes::from_static("d"),
-                v2: Utf8Bytes::from_static("2"),
-                leaf: None,
-            })
-        };
-
-        // Push 16 messages into a 4-cap channel. The receiver never drains;
-        // its next `recv().await` must therefore be Lagged.
-        for _ in 0..16 {
-            let _ = tx.send(dummy());
-        }
-
-        let err = rx
-            .recv()
-            .await
-            .expect_err("receiver should report lag after overrun");
-        match err {
-            broadcast::error::RecvError::Lagged(n) => {
-                assert!(n > 0, "Lagged(n) must report n>0; got {n}");
-            }
-            other => panic!("expected Lagged, got {other:?}"),
-        }
-    }
-
     /// After its own lag a compressed connection also skips what comes before
     /// the next compressor reset. Those messages are lost like the others, and
     /// are reported together rather than one by one.
@@ -960,40 +922,5 @@ mod tests {
             }
         }
         assert_eq!(reported, [36, deflate::EPOCH - 1 - 36]);
-    }
-
-    /// The failed-upgrade path. axum's `on_upgrade` drops the callback
-    /// without calling it when the handshake never completes, so a slot
-    /// released inside `handle_socket` is a slot leaked on every aborted
-    /// WebSocket. Build the same callback `upgrade()` builds, drop it
-    /// uninvoked, and assert the limiter got its slot back.
-    #[test]
-    fn dropping_the_upgrade_callback_returns_the_slot() {
-        let limiter = ConnectionLimiter::new(
-            crate::config::ConnectionLimitConfig {
-                enabled: true,
-                max_connections: 1,
-                per_ip_limit: Some(1),
-            },
-            None,
-        );
-        let ip: IpAddr = "127.0.0.1".parse().unwrap();
-
-        let guard = limiter.acquire(ip, None).expect("first slot");
-        assert_eq!(limiter.current_connections(), 1);
-        assert!(limiter.acquire(ip, None).is_err(), "limit of 1 must be enforced");
-
-        // What axum does to the callback when the upgrade fails.
-        let callback = move |_socket: ()| async move {
-            let _slot = guard;
-        };
-        drop(callback);
-
-        assert_eq!(
-            limiter.current_connections(),
-            0,
-            "an upgrade that never ran must not hold the slot"
-        );
-        assert!(limiter.acquire(ip, None).is_ok(), "slot must be reusable");
     }
 }

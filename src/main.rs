@@ -1912,6 +1912,48 @@ mod tests {
         }
     }
 
+    /// The client leaves while the 101 is still being written, so the upgrade
+    /// never happens.
+    #[tokio::test]
+    async fn a_failed_websocket_upgrade_gives_the_slot_back() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let yaml = "connection_limit: {enabled: true, max_connections: 1}\n";
+        let (router, limiter) = router_for(yaml, None);
+        let peer: SocketAddr = "10.0.0.1:4000".parse().unwrap();
+        let router = router.layer(axum::extract::connect_info::MockConnectInfo(peer));
+        let (mut client, server) = tokio::io::duplex(16);
+        let connection = tokio::spawn(
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(
+                    hyper_util::rt::TokioIo::new(server),
+                    hyper_util::service::TowerToHyperService::new(router),
+                )
+                .with_upgrades(),
+        );
+        client
+            .write_all(
+                b"GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+                  Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut head = [0; 12];
+        client.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"HTTP/1.1 101");
+        assert_eq!(limiter.current_connections(), 1);
+
+        drop(client);
+        assert!(connection.await.unwrap().is_err());
+        for _ in 0..100 {
+            if limiter.current_connections() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(limiter.current_connections(), 0);
+    }
+
     #[tokio::test]
     async fn a_reload_can_turn_auth_and_the_rate_limit_on() {
         let manager = HotReloadManager::new(HotReloadableConfig {
