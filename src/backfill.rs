@@ -1,7 +1,7 @@
 //! Re-read a fixed index range from one CT log and write it out as JSONL.
 //!
-//! Deliberately not the live watcher: the range is fixed before the first
-//! request, so the job is finite and repeatable, and it never touches the
+//! Deliberately not the live watcher: the range is fixed, cut only at the size
+//! the log has when the job starts, so the job is finite, and it never touches the
 //! live state file — a backfill must not move the position the streaming
 //! server is holding.
 
@@ -13,9 +13,9 @@ use bytes::Bytes;
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tracing::{debug, info, warn};
 
-use crate::config::CtLogConfig;
+use crate::config::{CtLogConfig, TreeSizeSource};
 use crate::ct::{parse_leaf_input_with_options, read_body, CtLog, FetchError, LogType};
-use crate::ct::static_ct::{decompress_tile, parse_tile_leaves, tile_url};
+use crate::ct::static_ct::{decompress_tile, parse_checkpoint, parse_tile_leaves, tile_url};
 use crate::models::{
     CertificateData, CertificateMessage, Source, Verification, VerificationState,
 };
@@ -84,7 +84,7 @@ pub fn resolve_target(logs: &[CtLog], want: &str) -> Result<CtLog, String> {
 }
 
 pub async fn run(
-    req: BackfillRequest,
+    mut req: BackfillRequest,
     log: CtLog,
     config: &CtLogConfig,
     client: &reqwest::Client,
@@ -143,13 +143,46 @@ pub async fn run(
         missing: Vec::new(),
     };
 
-    match log.log_type {
-        LogType::Rfc6962 => {
-            backfill_rfc6962(&req, &base_url, &source, &fetcher, &mut out, &mut report).await?
+    let tree_size = match fetcher.tree_size(&log, &base_url).await {
+        Ok(size) => Some(size),
+        Err(e) => {
+            warn!(error = %e.reason, "log size unknown; reading the range as if it were all there");
+            None
         }
-        LogType::StaticCt => {
-            backfill_static_ct(&req, &base_url, &source, &fetcher, &mut out, &mut report).await?
+    };
+    tokio::time::sleep(pace).await;
+
+    let asked_end = req.end;
+    let head = tree_size.unwrap_or(u64::MAX);
+    if head > req.start {
+        req.end = asked_end.min(head - 1);
+        match log.log_type {
+            LogType::Rfc6962 => {
+                backfill_rfc6962(&req, &base_url, &source, &fetcher, &mut out, &mut report).await?
+            }
+            LogType::StaticCt => {
+                // Only a tree size a checkpoint was published for has a partial tile.
+                let signed_size =
+                    tree_size.filter(|_| log.tree_size_source == TreeSizeSource::Checkpoint);
+                backfill_static_ct(
+                    &req,
+                    signed_size,
+                    &base_url,
+                    &source,
+                    &fetcher,
+                    &mut out,
+                    &mut report,
+                )
+                .await?
+            }
         }
+    }
+    if head <= asked_end {
+        warn!(
+            tree_size = head,
+            "the log ends before the requested range does"
+        );
+        report.miss(head.max(req.start), asked_end);
     }
 
     out.flush_all().await.map_err(|e| e.to_string())?;
@@ -241,6 +274,33 @@ impl Fetcher<'_> {
                 done => return done,
             }
         }
+    }
+
+    async fn tree_size(&self, log: &CtLog, base_url: &str) -> Result<u64, FetchFailure> {
+        #[derive(serde::Deserialize)]
+        struct Sth {
+            tree_size: u64,
+        }
+
+        if log.log_type == LogType::StaticCt && log.tree_size_source == TreeSizeSource::Checkpoint {
+            let host = base_url
+                .split_once("://")
+                .map_or(base_url, |(_, host)| host);
+            let origin = log.log_origin.as_deref().unwrap_or(host);
+            return self
+                .get(&format!("{base_url}/checkpoint"), |body| {
+                    parse_checkpoint(&String::from_utf8_lossy(&body), origin)
+                        .map(|checkpoint| checkpoint.tree_size)
+                        .ok_or_else(|| "unusable checkpoint".to_string())
+                })
+                .await;
+        }
+        self.get(&format!("{base_url}/ct/v1/get-sth"), |body| {
+            serde_json::from_slice::<Sth>(&body)
+                .map(|sth| sth.tree_size)
+                .map_err(|e| format!("malformed get-sth response: {e}"))
+        })
+        .await
     }
 
     async fn body(&self, url: &str) -> Result<Bytes, FetchFailure> {
@@ -369,6 +429,7 @@ async fn backfill_rfc6962(
 
 async fn backfill_static_ct(
     req: &BackfillRequest,
+    signed_size: Option<u64>,
     base_url: &str,
     source: &Arc<Source>,
     fetcher: &Fetcher<'_>,
@@ -386,7 +447,7 @@ async fn backfill_static_ct(
         let last = req.end.min(tile_start + TILE_WIDTH - 1);
 
         let expected = (last - tile_start + 1) as usize;
-        let fetched = fetcher.get(&url, |body| {
+        let parse = |body: Bytes| {
             let leaves = parse_tile_leaves(Bytes::from(decompress_tile(&body).into_owned()));
             if (expected..=TILE_WIDTH as usize).contains(&leaves.len()) {
                 Ok(leaves)
@@ -396,8 +457,19 @@ async fn backfill_static_ct(
                     "tile holds {found} readable entries, expected {expected}"
                 ))
             }
-        });
-        let leaves = match fetched.await {
+        };
+        let width = match signed_size {
+            Some(size) if size / TILE_WIDTH == tile_index => size % TILE_WIDTH,
+            _ => 0,
+        };
+        let mut fetched = fetcher
+            .get(&tile_url(base_url, 0, tile_index, width), parse)
+            .await;
+        // A log may drop the partial tile once the full one is there.
+        if width > 0 && fetched.is_err() {
+            fetched = fetcher.get(&url, parse).await;
+        }
+        let leaves = match fetched {
             Ok(leaves) => leaves,
             Err(e) => {
                 warn!(url = %url, error = %e.reason, "tile fetch failed; skipping tile");
@@ -760,5 +832,88 @@ mod tests {
         assert_eq!(written, Vec::from_iter(0..100));
         assert_eq!(report.unwrap().fetch_failures, 0);
         assert_eq!(server.asked("/ct/v1/get-entries?start=0&end=49"), 1);
+    }
+
+    fn checkpoint(origin: &str, size: u64) -> Reply {
+        let note = format!("{origin}\n{size}\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n");
+        (200, note.into_bytes())
+    }
+
+    /// 700 entries leave 188 in the last tile, which has an address of its own
+    /// until it fills up.
+    #[tokio::test]
+    async fn the_last_partial_tile_is_read() {
+        for (filled_up, addressed_as) in [(false, "/tile/data/002.p/188"), (true, "/tile/data/002")]
+        {
+            let der = cert();
+            let server = FakeLog::start(move |path, _| match path {
+                "/checkpoint" => checkpoint("log.example/a", 700),
+                "/tile/data/000" | "/tile/data/001" => tile(&der, 256),
+                "/tile/data/002.p/188" if !filled_up => tile(&der, 188),
+                "/tile/data/002" if filled_up => tile(&der, 256),
+                _ => (404, vec![]),
+            })
+            .await;
+            let mut log = static_log(&server.url);
+            log.log_origin = Some("log.example/a".into());
+            let (report, written) = replay(log, (0, 699), &quick()).await;
+            assert_eq!(written, Vec::from_iter(0..700));
+            assert_eq!(report.unwrap().missing, []);
+            assert_eq!(server.asked(addressed_as), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn entries_the_log_does_not_have_yet_are_missing_and_not_asked_for() {
+        let der = cert();
+        let server = FakeLog::start(move |path, _| match path {
+            "/ct/v1/get-sth" => sth(150),
+            _ if path.contains("&end=149") => entries(path, &der, 150),
+            _ => (400, vec![]),
+        })
+        .await;
+        for (range, expected) in [((120, 399), 120..150), ((150, 399), 0..0)] {
+            let (report, written) = replay(log("rfc", &server.url), range, &quick()).await;
+            assert_eq!(written, Vec::from_iter(expected));
+            assert_eq!(report.unwrap().missing, [(150, 399)]);
+        }
+        assert_eq!(server.requests.lock().len(), 3);
+    }
+
+    /// Such a log publishes no checkpoint and no partial tiles.
+    #[tokio::test]
+    async fn a_get_sth_log_is_read_up_to_its_last_full_tile() {
+        let der = cert();
+        let server = FakeLog::start(move |path, _| match path {
+            "/ct/v1/get-sth" => sth(700),
+            "/tile/data/000" | "/tile/data/001" => tile(&der, 256),
+            _ => (404, vec![]),
+        })
+        .await;
+        let mut log = static_log(&server.url);
+        log.tree_size_source = TreeSizeSource::GetSth;
+        let (report, written) = replay(log, (300, 999), &quick()).await;
+        assert_eq!(written, Vec::from_iter(300..512));
+        assert_eq!(report.unwrap().missing, [(512, 999)]);
+        let requests = server.requests.lock();
+        assert!(
+            !requests
+                .iter()
+                .any(|p| p.contains(".p/") || p.ends_with("/003"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_short_tile_is_missing() {
+        let der = cert();
+        let server = FakeLog::start(move |path, _| match path {
+            "/tile/data/001" => tile(&der, 40),
+            "/checkpoint" => (404, vec![]),
+            _ => tile(&der, 256),
+        })
+        .await;
+        let (report, written) = replay(static_log(&server.url), (10, 767), &quick()).await;
+        assert_eq!(written, Vec::from_iter((10..256).chain(512..768)));
+        assert_eq!(report.unwrap().missing, [(256, 511)]);
     }
 }
