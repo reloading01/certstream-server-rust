@@ -134,7 +134,7 @@ impl PageBoundary {
             return false;
         }
         let cut = start + served;
-        let unit = (cut & cut.wrapping_neg()).min(max_unit);
+        let unit = (cut & !cut.wrapping_sub(1)).min(max_unit);
         if unit < MIN_PAGE_BOUNDARY {
             *self = Self::default();
             return false;

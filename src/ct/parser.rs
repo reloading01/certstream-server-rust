@@ -370,14 +370,14 @@ fn decode_name_value(value: &Any) -> Option<String> {
     let bytes = value.data;
     match value.tag() {
         Tag::BmpString if bytes.len().is_multiple_of(2) => {
-            let units = bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]));
+            let units = bytes.as_chunks().0.iter().copied().map(u16::from_be_bytes);
             char::decode_utf16(units).collect::<Result<_, _>>().ok()
         }
         Tag::UniversalString if bytes.len().is_multiple_of(4) => bytes
-            .chunks_exact(4)
-            .map(|c| char::from_u32(u32::from_be_bytes([c[0], c[1], c[2], c[3]])))
+            .as_chunks()
+            .0
+            .iter()
+            .map(|c| char::from_u32(u32::from_be_bytes(*c)))
             .collect(),
         Tag::BmpString | Tag::UniversalString => None,
         tag => match std::str::from_utf8(bytes) {
