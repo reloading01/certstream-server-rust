@@ -181,7 +181,6 @@ impl StateManager {
         if let Some(ref path) = self.file_path
             && !self.save_to_file(path).await
         {
-            // Save failed — re-arm so the next tick retries.
             self.dirty.store(true, Ordering::Release);
         }
     }
@@ -201,13 +200,16 @@ impl StateManager {
         Ok(())
     }
 
-    /// Returns true on a fully successful write+rename, false otherwise.
-    /// Caller re-arms the dirty flag on false.
+    /// Returns true once the file holds every read position. False after a
+    /// failed write, or while acknowledgements hold a position back.
     async fn save_to_file(&self, path: &str) -> bool {
         let mut logs = std::collections::HashMap::new();
+        let mut held_back = false;
         for entry in self.states.iter() {
             let mut state = entry.value().clone();
-            state.current_index = self.savable_index(entry.key(), state.current_index);
+            let read_index = state.current_index;
+            state.current_index = self.savable_index(entry.key(), read_index);
+            held_back |= state.current_index < read_index;
             logs.insert(entry.key().clone(), state);
         }
 
@@ -230,7 +232,7 @@ impl StateManager {
         match tokio::fs::rename(&tmp_path, path).await {
             Ok(_) => {
                 debug!(path = %path, "saved state to file");
-                true
+                !held_back
             }
             Err(e) => {
                 error!(path = %path, error = %e, "failed to rename state file");
@@ -519,6 +521,32 @@ mod tests {
         manager.save_if_dirty().await;
         assert_eq!(saved(), 9_000);
 
+        cleanup_file(&path);
+    }
+
+    /// Acknowledgements arrive after the read they belong to. When no log reads
+    /// anything more, nothing else asks for the save that records them.
+    #[tokio::test]
+    async fn acks_after_the_last_read_are_saved() {
+        let path = temp_state_path("late_acks");
+        cleanup_file(&path);
+        let manager = StateManager::new(Some(path.clone()), StateRecovery::Fresh).unwrap();
+        let acks = Arc::new(crate::nats::AckTracker::default());
+        manager.gate_saves_on_acks(Arc::clone(&acks));
+        acks.resume_at("log1", 100);
+        manager.update_index("log1", 102, 500);
+        manager.save_if_dirty().await;
+
+        let key: Arc<str> = Arc::from("log1");
+        acks.record_ack(&key, 100);
+        acks.record_ack(&key, 101);
+        manager.save_if_dirty().await;
+        let reloaded = StateManager::new(Some(path.clone()), StateRecovery::Fail).unwrap();
+        assert_eq!(reloaded.get_index("log1"), Some(102));
+
+        fs::remove_file(&path).unwrap();
+        manager.save_if_dirty().await;
+        assert!(!Path::new(&path).exists(), "nothing is left to save");
         cleanup_file(&path);
     }
 
