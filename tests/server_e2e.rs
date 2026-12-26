@@ -278,6 +278,35 @@ async fn both_status_pages_count_the_open_streams() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Every default install shares one User-Agent, and with it one quota at some
+/// logs. The proxy that nothing listens on keeps this test off the network.
+#[test]
+fn a_missing_user_agent_is_warned_about_once() {
+    for (name, user_agent, warnings) in [
+        ("ua-unset", None, 1),
+        ("ua-blank", Some(" "), 1),
+        ("ua-set", Some("example-monitor/1.0"), 0),
+    ] {
+        let dir = empty_dir(name);
+        let mut command = Command::new(BIN);
+        command
+            .current_dir(&dir)
+            .env("CERTSTREAM_CONFIG", dir.join("config.yaml"))
+            .env("CERTSTREAM_HOST", "127.0.0.1")
+            .env("CERTSTREAM_PORT", pick_port().to_string())
+            .env("HTTPS_PROXY", "http://127.0.0.1:9");
+        if let Some(user_agent) = user_agent {
+            command.env("CERTSTREAM_USER_AGENT", user_agent);
+        }
+        let output = command.output().unwrap();
+        let log = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        assert_eq!(output.status.code(), Some(1), "has no log to watch: {log}");
+        let lines = log.lines().filter(|line| line.contains("user_agent is not set"));
+        assert_eq!(lines.count(), warnings, "{name}: {log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// The process may only exit once every client has its Close frame.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg(unix)]

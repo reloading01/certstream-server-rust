@@ -262,8 +262,10 @@ async fn main() {
             ua.to_string()
         }
         None => {
-            if config.ct_log.user_agent.is_some() {
-                warn!("configured User-Agent is blank; falling back to the default");
+            if !cli_args.dry_run {
+                warn!(
+                    "ct_log.user_agent is not set; some logs answer 429 to the default because every install that uses it shares one request limit. Set a name and contact of your own"
+                );
             }
             DEFAULT_USER_AGENT.to_string()
         }
